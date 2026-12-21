@@ -1,6 +1,6 @@
 'use strict';
 /* Prospection de nuit — version mobile gratuite.
-   Commerces: OpenStreetMap (Overpass). IA: Gemini (palier gratuit). Données: stockées sur ton téléphone. */
+   Commerces: OpenStreetMap (Overpass). IA: Gemini (palier gratuit). Données: sur ton téléphone. */
 
 const KEY = 'pn_data_v1';
 const OVERPASS = [
@@ -10,6 +10,7 @@ const OVERPASS = [
 ];
 const GEMINI = 'https://generativelanguage.googleapis.com/v1beta';
 const STATUSES = ['nouveau', 'contacté', 'répondu', 'client', 'rejeté'];
+const PIPE = ['nouveau', 'contacté', 'répondu', 'client'];
 
 const GROUPS = {
   'Restaurants, cafés, bars': ['["amenity"~"^(restaurant|cafe|bar|pub|fast_food|ice_cream|biergarten)$"]'],
@@ -34,14 +35,22 @@ const EXCLUDE = ['mcdonald', 'tim hortons', 'starbucks', 'subway', 'walmart', 'c
   'iga', 'metro', 'maxi', 'super c', 'jean coutu', 'pharmaprix', 'uniprix', 'brunet', 'dollarama', 'rona', 'home depot',
   'bmr', 'a&w', 'harvey', 'st-hubert', 'pizza hut', 'domino', 'burger king', 'kfc', 'wendy', 'popeyes', 'second cup',
   'ultramar', 'esso', 'shell', 'petro-canada', 'desjardins', 'banque', 'bmo', 'rbc', 'scotiabank', 'cibc'];
+const TONES = {
+  chaleureux: 'chaleureux et personnel',
+  direct: 'direct et efficace: va droit au but, sans détour',
+  court: 'très court: courriel de 60 à 80 mots, DM de 25 à 40 mots',
+  decontracte: 'décontracté et léger, avec un brin d\'humour sobre',
+};
 
 function defaults() {
   return {
     settings: {
-      geminiKey: '', model: '', models: [], useTools: true, perRun: 10, delaySec: 8, includeNoContact: false,
+      geminiKey: '', model: '', models: [], useTools: false, autoModel: true, perRun: 10, delaySec: 12, dailyGoal: 5,
+      includeNoContact: false, tone: 'chaleureux',
       areas: ['Drummondville'], groups: Object.keys(GROUPS), exclude: EXCLUDE, vouvoiement: true,
       profile: {
         business_name: 'La Maison RDP', website: 'https://www.lamaisonrdp.com',
+        pitch: "On fait du montage vidéo, des Reels et du contenu web pour les entreprises d'ici.",
         services: 'Enregistrement (studio audio), montage vidéo, création de Reels et contenu web pour les entreprises et créateurs de Drummondville.',
         offer: "Offre d'entrée: un premier Reel ou une capsule vidéo à prix d'essai (à ajuster).",
         tone: 'Chaleureux, direct, humain, québécois naturel. Pas de jargon marketing.',
@@ -66,12 +75,14 @@ function save() {
 const $ = (id) => document.getElementById(id);
 const h = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const lines = (s) => String(s || '').split('\n').map((x) => x.trim()).filter(Boolean);
+const wc = (s) => (String(s || '').trim() ? String(s).trim().split(/\s+/).length : 0);
+const ver = (n) => parseFloat((/(\d+(?:\.\d+)?)/.exec(n) || [0, 0])[1]);
 let toastT;
-function toast(msg) { const t = $('toast'); t.textContent = msg; t.classList.add('on'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('on'), 2200); }
-const RUN = { active: false, stop: false, log: [] };
+function toast(msg, ms = 2400) { const t = $('toast'); t.textContent = msg; t.classList.add('on'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('on'), ms); }
+const RUN = { active: false, stop: false, log: [], total: 0, done: 0, label: '' };
 function log(m) { RUN.log.push(new Date().toLocaleTimeString('fr-CA') + ' ' + m); if (RUN.log.length > 80) RUN.log.shift(); paintRun(); }
 async function sleep(ms) { const end = Date.now() + ms; while (Date.now() < end && !RUN.stop) await new Promise((r) => setTimeout(r, 250)); }
-function fatal(msg) { const e = new Error(msg); e.fatal = true; return e; }
+function fatal(msg, modelIssue) { const e = new Error(msg); e.fatal = true; e.modelIssue = !!modelIssue; return e; }
 function fbUrl(v) { v = String(v || '').trim(); if (!v) return ''; return v.startsWith('http') ? v : 'https://www.facebook.com/' + v.replace(/^@/, ''); }
 function igUrl(v) { v = String(v || '').trim(); if (!v) return ''; return v.startsWith('http') ? v : 'https://www.instagram.com/' + v.replace(/^@/, ''); }
 function webUrl(v) { v = String(v || '').trim(); if (!v) return ''; return v.startsWith('http') ? v : 'https://' + v; }
@@ -81,6 +92,32 @@ function messengerUrl(fb) {
   return !p || ['profile.php', 'pages', 'people', 'p'].includes(p) ? fb : 'https://m.me/' + p;
 }
 function isSocial(u) { return /facebook\.com|instagram\.com|tiktok\.com|linkedin\.com/i.test(u || ''); }
+function hue(s) { let x = 0; for (const c of String(s)) x = (x * 31 + c.charCodeAt(0)) % 360; return x; }
+function initials(s) { const w = String(s).replace(/[^\p{L}\p{N} ]/gu, '').trim().split(/\s+/); return ((w[0] || '?')[0] + (w[1] ? w[1][0] : '')).toUpperCase(); }
+function shortAddr(a) { return String(a || '').split(',')[0]; }
+
+const ICONS = {
+  home: '<path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/>',
+  users: '<path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
+  plus: '<line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>',
+  sliders: '<line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/>',
+  phone: '<path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"/>',
+  mail: '<path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/>',
+  msg: '<path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/>',
+  insta: '<rect x="2" y="2" width="20" height="20" rx="5" ry="5"/><path d="M16 11.37A4 4 0 1 1 12.63 8 4 4 0 0 1 16 11.37z"/><line x1="17.5" y1="6.5" x2="17.51" y2="6.5"/>',
+  globe: '<circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>',
+  pin: '<path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/>',
+  copy: '<rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
+  check: '<polyline points="20 6 9 17 4 12"/>',
+  back: '<polyline points="15 18 9 12 15 6"/>',
+  refresh: '<polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>',
+  trash: '<polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6m5 0V4a2 2 0 0 1 2-2h0a2 2 0 0 1 2 2v2"/>',
+  zap: '<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>',
+  stop: '<rect x="6" y="6" width="12" height="12" rx="2"/>',
+  search: '<circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>',
+  send: '<line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/>',
+};
+const ic = (n, c = '') => `<svg class="ic ${c}" viewBox="0 0 24 24" aria-hidden="true">${ICONS[n] || ''}</svg>`;
 
 /* ---------- OpenStreetMap ---------- */
 function overpassQuery(area, filters) {
@@ -95,7 +132,7 @@ async function overpass(q) {
       const r = await fetch(u, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'data=' + encodeURIComponent(q) });
       const txt = await r.text();
       if (!r.ok) throw new Error('code ' + r.status);
-      if (txt.trimStart()[0] !== '{') { // page d'erreur (XML/HTML) au lieu de JSON
+      if (txt.trimStart()[0] !== '{') {
         const msg = txt.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').match(/(runtime error[^.]*|timed out|too busy|rate_limited|parse error[^.]*)/i);
         throw new Error(msg ? msg[0].trim() : 'réponse illisible');
       }
@@ -126,7 +163,7 @@ function fromOsm(el, cfg) {
     facebook: fbUrl(t.facebook || t['contact:facebook']),
     instagram: igUrl(t.instagram || t['contact:instagram']),
   };
-  if (isSocial(p.website)) { // « site » qui est en fait une page sociale
+  if (isSocial(p.website)) {
     if (/facebook/i.test(p.website) && !p.facebook) p.facebook = p.website;
     if (/instagram/i.test(p.website) && !p.instagram) p.instagram = p.website;
     p.website = '';
@@ -135,12 +172,72 @@ function fromOsm(el, cfg) {
   if (!contactable && !cfg.includeNoContact) return null;
   return p;
 }
+
+/* ---------- messages « modèle » (fonctionne sans IA) et score estimé ---------- */
+const HOOKS = [
+  [/caf[eé]|restaurant|bar\b|pub|brasserie|boulanger|p[aâ]tisserie|cr[eè]merie|traiteur|restauration|biergarten/i, "un Reel de 20 secondes qui fait saliver: l'ambiance, vos plats signature, l'équipe en action"],
+  [/coiff|beaut|esth[eé]t|spa|massage|tatou|ongle|barbier|cosm[eé]t|sauna/i, 'un Reel « avant / après » qui montre votre travail et donne envie de réserver'],
+  [/entra[iî]nement|fitness|yoga|danse|sport|gym|crossfit|pilates|boxe/i, "un Reel d'une séance qui donne le goût de s'inscrire dès cette semaine"],
+  [/auto|garage|carross|concession|pneu|m[eé]canique/i, 'une courte vidéo qui présente votre atelier et vos services (ou un véhicule vedette)'],
+  [/immobil|courtier/i, 'une visite vidéo verticale de vos propriétés, idéale pour Instagram et Facebook'],
+  [/h[oô]tel|motel|auberge|g[iî]te|salle|[eé]v[eé]nement|th[eé][aâ]tre|mus[eé]e|galerie|attraction|nightclub/i, "une vidéo qui fait vivre l'expérience du lieu avant même d'y mettre les pieds"],
+  [/clinique|dent|m[eé]dic|v[eé]t[eé]rin|chiro|optom|physio|sant[eé]/i, "une courte capsule qui présente l'équipe et rassure les nouveaux clients"],
+  [/construc|entrepren|paysag|menuis|plomb|[eé]lectric|toit|r[eé]no|m[eé]tier|artisan/i, 'une vidéo de chantier « avant / après » qui prouve la qualité de votre travail'],
+  [/magasin|boutique|v[eê]tement|fleur|bijou|meuble|d[eé]co|librairie|shop/i, "un Reel qui met en valeur vos nouveautés et l'ambiance de votre boutique"],
+];
+const DEFAULT_HOOK = 'un court Reel qui présente ce qui vous distingue de vos concurrents';
+function hookFor(p) {
+  const txt = `${p.category || ''} ${p.name || ''}`;
+  const m = HOOKS.find(([re]) => re.test(txt));
+  return { hook: m ? m[1] : DEFAULT_HOOK, matched: !!m };
+}
+function heuristicScore(p) {
+  let s = 48;
+  if (hookFor(p).matched) s += 10;
+  if (p.facebook || p.instagram) s += 8;
+  if (p.phone) s += 5;
+  if (p.email) s += 5;
+  if (!p.website) s += 6;
+  return Math.max(20, Math.min(78, s));
+}
+function localDrafts(p, cfg = S.settings) {
+  const pf = cfg.profile, v = cfg.vouvoiement;
+  const T = (a, b) => (v ? a : b);
+  const hk = hookFor(p).hook.replace(/vous|votre|vos/g, (m) => (v ? m : { vous: 'te', votre: 'ton', vos: 'tes' }[m]));
+  const intro = `Je suis de ${pf.business_name}, ici à Drummondville. ${pf.pitch}`.trim();
+  const email_body = `Bonjour,
+
+${intro}
+
+En découvrant ${p.name}, je me suis dit qu'${hk} pourrait vraiment ${T('vous démarquer', 'te démarquer')}.
+
+${T('Seriez-vous ouvert', 'Serais-tu ouvert')} à en discuter 10 minutes cette semaine? ${T('Je peux aussi vous envoyer', "Je peux aussi t'envoyer")} un petit exemple avant.
+
+${pf.signature}
+
+${T('Si ce n\'est pas pertinent, répondez simplement « non merci » et je ne vous écrirai plus.', 'Si ce n\'est pas pertinent, réponds simplement « non merci » et je ne t\'écrirai plus.')}`;
+  const dm = `Bonjour! Je suis de ${pf.business_name}, ici à Drummondville. J'ai découvert ${p.name} et je pense qu'${hk} pourrait ${T('vous', 'te')} faire beaucoup de bien. ${T('Ça vous dirait que je vous envoie', "Ça te dirait que je t'envoie")} un petit exemple?`;
+  const call_script = `1. « Bonjour, ici [ton prénom] de ${pf.business_name}, à Drummondville. ${T('Je vous dérange 30 secondes?', 'Je te dérange 30 secondes?')} »
+2. « J'ai découvert ${p.name} et je pensais à ${hk}. »
+3. « ${T('Ça vous intéresserait que je vous envoie', "Ça t'intéresserait que je t'envoie")} un exemple par courriel ou Messenger? »
+4. Si non: « Aucun problème, bonne journée! » — Si oui: noter son courriel et mettre le prospect à « contacté ».`;
+  return { email_subject: `Un Reel pour ${p.name}?`, email_body, dm, call_script, source: 'modele', at: new Date().toISOString() };
+}
 function newProspect(base) {
-  return {
-    n: S.nextN++, status: 'nouveau', score: 0, analyzed: false, attempts: 0, analysis: null, drafts: null,
+  const p = {
+    n: S.nextN++, status: 'nouveau', score: 0, ai: false, attempts: 0, analysis: null, drafts: null,
     notes: '', created: new Date().toISOString(), contactedAt: null, emailGuess: false, ...base,
   };
+  p.drafts = localDrafts(p);
+  p.score = heuristicScore(p);
+  return p;
 }
+// Anciennes données: ajoute les messages « modèle » et le champ ai
+S.prospects.forEach((p) => {
+  if (p.ai === undefined) p.ai = !!p.analyzed;
+  if (!p.drafts) { p.drafts = localDrafts(p); if (!p.ai) p.score = heuristicScore(p); }
+});
+
 async function discover(n) {
   const cfg = S.settings;
   const combos = [];
@@ -186,41 +283,63 @@ const JSON_SHAPE = `{
   "reseaux": {"facebook": null, "instagram": null},
   "limites": "ce que tu n'as pas pu vérifier"
 }`;
-function buildSystem(cfg) {
+const MSG_SHAPE = `{
+  "courriel": {"objet": "...", "corps": "..."},
+  "dm": "message court pour Messenger/Instagram",
+  "script_appel": "3 à 5 lignes pour un appel",
+  "angle": "l'idée concrète retenue, en 1 phrase"
+}`;
+function rulesBlock(cfg) {
   const p = cfg.profile;
   const adresse = cfg.vouvoiement ? 'vouvoie (vous)' : 'tutoie (tu)';
-  return `Tu es l'assistant de prospection de ${p.business_name}, à Drummondville (Québec).
-
-CE QU'ON VEND
+  return `CE QU'ON VEND
 ${p.services}
+Ce qu'on dit en une phrase: ${p.pitch}
 Offre / angle commercial: ${p.offer}
 Site: ${p.website}
 
-TA TÂCHE
-On te donne les données d'une entreprise locale. Tu évalues si elle est un bon prospect pour nos services vidéo/audio/contenu, puis tu rédiges des messages que le propriétaire de ${p.business_name} enverra LUI-MÊME à la main.
-
-RÈGLES STRICTES
-- Si un site web est fourni, consulte-le (et cherche sur le web si tu as cet outil) pour repérer: courriels affichés, liens Facebook/Instagram, présence de vidéo, activité récente. Si tu n'arrives pas à le consulter, écris-le dans "limites" et ne devine rien.
-- N'invente JAMAIS un fait. Interdit d'écrire « j'ai vu votre dernière vidéo » ou de citer un produit, un événement ou un prix que tu n'as pas vérifié. En cas de doute, reste général ou mets null.
-- "courriels_trouves": uniquement des adresses que tu as réellement vues affichées. Sinon liste vide.
-- Messages écrits par le propriétaire (« je »), en français québécois naturel, ton: ${p.tone}. Tu ${adresse} le destinataire.
+RÈGLES D'ÉCRITURE
+- Les messages sont écrits par le propriétaire de ${p.business_name} (« je »), en français québécois naturel, style: ${p.tone}. Tu ${adresse} le destinataire.
+- N'invente JAMAIS un fait. Interdit d'écrire « j'ai vu votre dernière vidéo » ou de citer un produit, un événement ou un prix que tu n'as pas vérifié. Reste concret mais honnête: décris une IDÉE de vidéo adaptée à CE type de commerce, pas un constat inventé.
 - Courriel: 90 à 140 mots, objet court et non vendeur. DM: 35 à 60 mots. Pas de « j'espère que ce message vous trouve bien », pas de flatterie générique, pas de jargon, pas de promesses chiffrées, pas de prix sauf si l'offre ci-dessus en mentionne un.
-- Chaque message contient UNE idée concrète adaptée à CE commerce et UN seul appel à l'action léger (en discuter 10 minutes, envoyer un exemple, passer les voir).
+- Chaque message contient UNE idée concrète adaptée à CE commerce (en citant son nom) et UN seul appel à l'action léger (en discuter 10 minutes, envoyer un exemple, passer les voir).
 - Le courriel se termine par la signature suivante, puis cette ligne: « Si ce n'est pas pertinent, répondez simplement « non merci » et je ne vous écrirai plus. »
 Signature:
-${p.signature}
+${p.signature}`;
+}
+function buildSystem(cfg, web) {
+  return `Tu es l'assistant de prospection de ${cfg.profile.business_name}, à Drummondville (Québec).
+
+TA TÂCHE
+On te donne les données d'une entreprise locale. Tu évalues si elle est un bon prospect pour nos services vidéo/audio/contenu, puis tu rédiges les messages d'approche que le propriétaire enverra LUI-MÊME à la main.
+
+${rulesBlock(cfg)}
+- ${web ? "Consulte le site web fourni (et cherche sur le web) pour repérer courriels affichés, liens Facebook/Instagram, présence de vidéo, activité récente. Si tu n'arrives pas à le consulter, écris-le dans \"limites\"." : "Tu n'as PAS accès au web: base-toi uniquement sur les données fournies, et écris dans \"limites\" ce que tu n'as pas pu vérifier."}
+- "courriels_trouves": uniquement des adresses réellement vues. Sinon liste vide.
 - Score 0-100: 80+ = excellent fit (secteur visuel, peu ou pas de vidéo, entreprise active, facile à joindre); 50-79 = correct; moins de 50 = faible.
 - "reseaux": une URL Facebook/Instagram seulement si elle apparaît dans les données ou ce que tu as consulté; sinon null.
 - Réponds avec UN SEUL objet JSON valide, sans texte avant ou après, de cette forme:
 ${JSON_SHAPE}`;
 }
-function buildUser(p) {
-  return "Données de l'entreprise:\n" + JSON.stringify({
+function buildMsgSystem(cfg, opts) {
+  const tone = TONES[opts.tone] || TONES.chaleureux;
+  return `Tu rédiges des messages d'approche personnalisés pour ${cfg.profile.business_name}, à Drummondville (Québec). Le propriétaire les enverra lui-même à la main.
+
+${rulesBlock(cfg)}
+- Ton demandé pour CE message: ${tone}.
+${opts.instruction ? `- Consigne spéciale du propriétaire (prioritaire): ${opts.instruction}\n` : ''}- Réponds avec UN SEUL objet JSON valide, sans texte avant ou après, de cette forme:
+${MSG_SHAPE}`;
+}
+function prospectData(p) {
+  return {
     nom: p.name, categorie: p.category, adresse: p.address, telephone: p.phone, site_web: p.website || null,
     courriel_connu: p.email || null, facebook: p.facebook || null, instagram: p.instagram || null,
     notes_du_proprietaire: p.notes || '',
-  }, null, 1);
+    analyse_precedente: p.ai && p.analysis ? { resume: p.analysis.resume, besoins_video: p.analysis.besoins_video, angle: p.analysis.angle } : undefined,
+  };
 }
+const buildUser = (p) => "Données de l'entreprise:\n" + JSON.stringify(prospectData(p), null, 1);
+
 function extractJson(text) {
   if (!text) throw new Error('réponse vide');
   text = text.replace(/^```(?:json)?|```$/gm, '').trim();
@@ -238,16 +357,17 @@ function extractJson(text) {
   }
   throw new Error('aucun JSON valide dans la réponse');
 }
-async function gemini(system, user, tools) {
-  const { geminiKey: key, model } = S.settings;
+async function gemini(system, user, tools, model, maxAttempts = 3) {
+  const key = S.settings.geminiKey;
   if (!key || !model) throw fatal('Clé Gemini ou modèle manquant (Réglages).');
   const body = {
     systemInstruction: { parts: [{ text: system }] },
     contents: [{ role: 'user', parts: [{ text: user }] }],
-    generationConfig: { temperature: 0.7, maxOutputTokens: 8192 },
+    generationConfig: { temperature: 0.8, maxOutputTokens: 8192 },
   };
   if (tools) body.tools = [{ url_context: {} }, { google_search: {} }];
-  for (let attempt = 0; attempt < 4; attempt++) {
+  let lastRate = '';
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
     const r = await fetch(`${GEMINI}/models/${encodeURIComponent(model)}:generateContent`, {
       method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key }, body: JSON.stringify(body),
     });
@@ -260,26 +380,56 @@ async function gemini(system, user, tools) {
     const e = await r.json().catch(() => ({}));
     const msg = e.error?.message || r.statusText;
     if (r.status === 429) {
-      if (/PerDay|daily/i.test(JSON.stringify(e))) throw fatal('Quota quotidien Gemini atteint. Reprends demain.');
-      const m = /"retryDelay":\s*"(\d+(?:\.\d+)?)s"/.exec(JSON.stringify(e));
+      const raw = JSON.stringify(e);
+      const ids = [...new Set([...raw.matchAll(/"quotaId":\s*"([^"]+)"/g)].map((m) => m[1]))].join(', ');
+      if (/PerDay|daily/i.test(raw)) throw fatal(`Quota quotidien atteint pour ${model} (${ids || 'par jour'}).`, true);
+      if (/limit:\s*0\b/.test(raw)) throw fatal(`${model} n'est pas offert gratuitement (limite 0).`, true);
+      const m = /"retryDelay":\s*"(\d+(?:\.\d+)?)s"/.exec(raw);
       const wait = Math.min(90, (m ? parseFloat(m[1]) : 30) + 2);
-      log(`Limite de vitesse atteinte, pause de ${Math.round(wait)} s…`);
+      lastRate = ids || String(msg).slice(0, 120);
+      if (attempt + 1 >= maxAttempts) break;
+      log(`Limite atteinte sur ${model}, pause de ${Math.round(wait)} s…`);
       await sleep(wait * 1000);
       if (RUN.stop) throw fatal('Arrêté.');
       continue;
     }
+    if (r.status === 404) { const er = new Error(`Modèle introuvable: ${model}`); er.modelIssue = true; throw er; }
     if (r.status === 403 || (r.status === 400 && /API key/i.test(msg))) throw fatal('Clé Gemini refusée: ' + msg);
     if (r.status >= 500) { await sleep(5000); continue; }
     const er = new Error(msg); er.status = r.status; throw er;
   }
-  throw new Error('Gemini indisponible après plusieurs essais');
+  const er = new Error(`Limite de vitesse atteinte sur ${model} (${lastRate}).`);
+  er.rate = true; throw er;
 }
-async function geminiJson(system, user) {
-  if (S.settings.useTools) {
-    try { return extractJson(await gemini(system, user, true)); }
-    catch (e) { if (e.fatal) throw e; log('Outils web indisponibles ou réponse illisible, nouvel essai sans…'); }
+function modelChain() {
+  const cur = S.settings.model, list = S.settings.models || [];
+  const rank = (n) => (/lite/.test(n) ? 0 : 1);
+  const alt = list.filter((n) => n !== cur && /flash/.test(n) && !/(image|tts|live|audio|thinking|preview|exp|latest|robotics|computer|embedding)/.test(n))
+    .sort((a, b) => rank(a) - rank(b) || ver(b) - ver(a));
+  return [cur, ...alt].slice(0, 3).filter(Boolean);
+}
+async function geminiJson(system, user, tools) {
+  const chain = modelChain();
+  let lastErr;
+  for (let i = 0; i < chain.length; i++) {
+    const m = chain[i];
+    const more = S.settings.autoModel && i < chain.length - 1;
+    try {
+      let out;
+      if (tools) {
+        try { out = extractJson(await gemini(system, user, true, m, more ? 1 : 3)); }
+        catch (e) { if ((e.fatal && !e.modelIssue) || e.rate || e.modelIssue) throw e; log('Outils web indisponibles ou réponse illisible, nouvel essai sans…'); }
+      }
+      if (!out) out = extractJson(await gemini(system, user, false, m, more ? 1 : 3));
+      if (m !== S.settings.model) { S.settings.model = m; save(); log('Modèle utilisé désormais: ' + m); }
+      return out;
+    } catch (e) {
+      lastErr = e;
+      if ((e.rate || e.modelIssue) && more) { log(`${e.message} Je passe au modèle ${chain[i + 1]}…`); continue; }
+      throw e;
+    }
   }
-  return extractJson(await gemini(system, user, false));
+  throw lastErr;
 }
 function cleanResult(r) {
   let score = parseInt(r.score, 10); if (!(score >= 0)) score = 0; score = Math.min(100, score);
@@ -299,11 +449,30 @@ function cleanResult(r) {
   };
 }
 async function analyzeProspect(p) {
-  const r = cleanResult(await geminiJson(buildSystem(S.settings), buildUser(p)));
-  Object.assign(p, { score: r.score, analysis: r.analysis, drafts: r.drafts, analyzed: true, analyzedAt: new Date().toISOString() });
+  const web = !!S.settings.useTools;
+  const r = cleanResult(await geminiJson(buildSystem(S.settings, web), buildUser(p), web));
+  Object.assign(p, { score: r.score, analysis: r.analysis, ai: true, analyzedAt: new Date().toISOString() });
+  const usable = r.drafts.email_body && r.drafts.dm;
+  if (usable && !p.drafts?.edited) p.drafts = { ...r.drafts, source: 'ia', at: new Date().toISOString() };
   if (!p.email && r.emails[0]) { p.email = r.emails[0]; p.emailGuess = true; }
   if (!p.facebook && r.socials.facebook) p.facebook = r.socials.facebook;
   if (!p.instagram && r.socials.instagram) p.instagram = r.socials.instagram;
+}
+/* Écrit (ou réécrit) les messages d'approche d'un prospect avec l'IA.
+   opts: { tone, instruction, web, kinds: 'tous'|'courriel'|'dm'|'appel' } */
+async function writeMessages(p, opts = {}) {
+  const raw = await geminiJson(buildMsgSystem(S.settings, opts), buildUser(p), !!opts.web);
+  const m = raw.courriel || {};
+  const kinds = opts.kinds || 'tous';
+  const d = { ...(p.drafts || localDrafts(p)) };
+  let changed = 0;
+  if ((kinds === 'tous' || kinds === 'courriel') && m.corps) { d.email_subject = String(m.objet || d.email_subject || ''); d.email_body = String(m.corps); changed++; }
+  if ((kinds === 'tous' || kinds === 'dm') && raw.dm) { d.dm = String(raw.dm); changed++; }
+  if ((kinds === 'tous' || kinds === 'appel') && raw.script_appel) { d.call_script = String(raw.script_appel); changed++; }
+  if (!changed) throw new Error("L'IA n'a rien renvoyé d'utilisable. Réessaie.");
+  d.source = 'ia'; d.edited = false; d.at = new Date().toISOString(); d.tone = opts.tone || S.settings.tone;
+  p.drafts = d;
+  if (raw.angle) p.analysis = { ...(p.analysis || {}), angle: String(raw.angle) };
 }
 async function loadModels() {
   const key = S.settings.geminiKey;
@@ -319,7 +488,6 @@ async function loadModels() {
   return list;
 }
 function pickDefault(list) {
-  const ver = (n) => parseFloat((/(\d+(?:\.\d+)?)/.exec(n) || [0, 0])[1]);
   const flash = list.filter((n) => /flash/.test(n) && !/(lite|image|tts|live|audio|thinking|preview|exp|latest|robotics|computer)/.test(n));
   flash.sort((a, b) => ver(b) - ver(a));
   return flash[0] || list[0] || '';
@@ -338,166 +506,265 @@ document.addEventListener('visibilitychange', () => { if (RUN.active && document
 async function runBatch(n) {
   if (RUN.active) return;
   if (!S.settings.geminiKey || !S.settings.model) { toast('Ajoute ta clé Gemini dans Réglages'); location.hash = '#reglages'; return; }
-  RUN.active = true; RUN.stop = false; RUN.log = []; paintRun(); keepAwake(true);
+  RUN.active = true; RUN.stop = false; RUN.log = []; RUN.total = 0; RUN.done = 0; RUN.label = 'Recherche de clients'; paintRun(); paintStatus(); keepAwake(true);
   let found = 0, done = 0;
   try {
-    log('Début. Garde l\'écran allumé et l\'app ouverte.');
+    log("Début. Garde l'écran allumé et l'app ouverte.");
     found = await discover(n);
-    const todo = S.prospects.filter((p) => !p.analyzed && p.attempts < 3).slice(0, n);
-    log(`${found} nouveau(x) trouvé(s). Analyse de ${todo.length} prospect(s)…`);
+    const todo = S.prospects.filter((p) => !p.ai && p.attempts < 3).sort((a, b) => b.score - a.score).slice(0, n);
+    RUN.total = todo.length;
+    log(`${found} nouveau(x) trouvé(s). Personnalisation IA de ${todo.length} prospect(s)…`);
     for (const p of todo) {
       if (RUN.stop) break;
       log('Analyse: ' + p.name);
-      try { await analyzeProspect(p); done++; }
-      catch (e) { log('Erreur: ' + e.message); if (e.fatal) break; p.attempts++; }
+      try { await analyzeProspect(p); done++; RUN.done = done; }
+      catch (e) { log('Erreur: ' + e.message); if (e.fatal || e.rate || e.modelIssue) break; p.attempts++; }
       save(); paintRun();
-      await sleep(S.settings.delaySec * 1000);
+      await sleep(Math.max(12, S.settings.delaySec) * 1000);
     }
-    log(RUN.stop ? 'Arrêté.' : `Terminé: ${done} analysé(s).`);
+    log(RUN.stop ? 'Arrêté.' : `Terminé: ${done} prospect(s) personnalisé(s) par l'IA.`);
   } catch (e) { log('Erreur: ' + e.message); }
   finally {
     RUN.active = false; S.lastRun = { at: new Date().toISOString(), found, done }; save(); keepAwake(false); render();
   }
 }
-function paintRun() {
-  const b = $('runbox');
-  if (!RUN.active && !RUN.log.length) { b.innerHTML = ''; return; }
-  b.innerHTML = `<div class="run">${RUN.active ? '⏳ En cours…' : 'Dernière exécution'}
-    ${RUN.active ? '<button data-act="stop" style="margin-left:8px">Arrêter</button>' : '<button data-act="clearlog" style="margin-left:8px">Fermer</button>'}
-    <div class="log">${h(RUN.log.join('\n'))}</div></div>`;
-  const l = b.querySelector('.log'); if (l) l.scrollTop = l.scrollHeight;
+/* Exécute une tâche IA unique (un prospect) avec indicateur d'occupation */
+async function busy(label, fn) {
+  if (RUN.active) return false;
+  RUN.active = true; RUN.stop = false; RUN.log = []; RUN.total = 0; RUN.done = 0; RUN.label = label; keepAwake(true); log(label); render();
+  let ok = false;
+  try { await fn(); ok = true; log('Terminé.'); }
+  catch (e) { log('Erreur: ' + e.message); toast(e.message.slice(0, 140), 4200); }
+  finally { RUN.active = false; save(); keepAwake(false); render(); }
+  return ok;
 }
 
-/* ---------- vues ---------- */
-const scoreCls = (s) => (s >= 80 ? 's-hi' : s >= 50 ? 's-mid' : 's-lo');
+/* ---------- affichage ---------- */
+const scoreCls = (p) => (!p.ai ? 'na' : p.score >= 80 ? 'hi' : p.score >= 50 ? 'mid' : 'lo');
+const ring = (p, big) => `<div class="ring ${scoreCls(p)} ${big ? 'lg' : ''}" style="--p:${p.score}" title="${p.ai ? 'Score IA' : 'Estimation (pas encore analysé par l\'IA)'}"><span>${p.score}</span></div>`;
+const avatar = (p, big) => `<div class="avatar ${big ? 'lg' : ''}" style="background:linear-gradient(135deg,hsl(${hue(p.name)} 62% 46%),hsl(${(hue(p.name) + 40) % 360} 62% 36%))">${h(initials(p.name))}</div>`;
+const srcTag = (p) => (p.drafts?.source === 'ia' ? '<span class="tag ai">✨ Messages IA</span>' : '<span class="tag tpl">Messages modèle</span>');
+const sameDay = (iso) => iso && new Date(iso).toDateString() === new Date().toDateString();
 function counts() {
-  const c = { en_attente: 0 }; STATUSES.forEach((s) => (c[s] = 0));
-  S.prospects.forEach((p) => { c[p.status]++; if (!p.analyzed && p.attempts < 3) c.en_attente++; });
+  const c = { attente: 0 }; STATUSES.forEach((s) => (c[s] = 0));
+  S.prospects.forEach((p) => { c[p.status]++; if (!p.ai && p.attempts < 3) c.attente++; });
   return c;
 }
-function viewList(mode, q) {
-  const c = counts();
+function pcard(p) {
+  const idea = p.analysis?.resume || 'Idée: ' + hookFor(p).hook;
+  return `<a class="pc" href="#p-${p.n}"><div class="pcard">${avatar(p)}
+    <div class="grow"><div class="nm">${h(p.name)}</div>
+    <div class="mut">${h(p.category || 'Commerce')}${p.address ? ' · ' + h(shortAddr(p.address)) : ''}${p.status !== 'nouveau' ? ' · ' + h(p.status) : ''}</div>
+    <div class="rs">${h(idea)}</div>
+    <div class="chan">${p.email ? ic('mail') : ''}${p.facebook ? ic('msg') : ''}${p.instagram ? ic('insta') : ''}${p.phone ? ic('phone') : ''}${p.website ? ic('globe') : ''}</div></div>
+    ${ring(p)}</div></a>`;
+}
+const emptyArt = '<svg viewBox="0 0 80 80" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><circle cx="34" cy="34" r="20" opacity=".5"/><path d="M50 50l16 16" opacity=".5"/><path d="M56 12a12 12 0 1 0 12 12 9 9 0 0 1-12-12z" stroke="#7c8cff"/></svg>';
+
+function viewToday() {
+  const c = counts(), s = S.settings;
+  const ready = S.prospects.filter((p) => p.status === 'nouveau');
+  const goal = Math.max(1, s.dailyGoal), doneToday = S.prospects.filter((p) => sameDay(p.contactedAt)).length;
+  const hr = new Date().getHours();
+  const hello = hr < 5 ? 'Bonne nuit 🌙' : hr < 12 ? 'Bonjour ☀️' : hr < 18 ? 'Bon après-midi 👋' : 'Bonsoir 🌆';
+  const steps = [
+    [!!s.geminiKey, 'Ajouter ta clé Gemini gratuite', '#reglages'],
+    [!/Prénom Nom/.test(s.profile.signature), 'Mettre ton nom et ton numéro dans la signature', '#reglages'],
+    [!!S.lastRun, 'Lancer ta première recherche', null],
+  ];
+  const setup = steps.every((x) => x[0]) ? '' : `<div class="card"><h2>Pour bien démarrer</h2><ul class="todo">${steps.map((x) =>
+    `<li class="${x[0] ? 'd' : ''}"><span class="c">${x[0] ? ic('check') : ''}</span>${x[2] && !x[0] ? `<a href="${x[2]}">${x[1]}</a>` : x[1]}</li>`).join('')}</ul></div>`;
+  const last = S.lastRun ? `Dernière recherche: ${h(new Date(S.lastRun.at).toLocaleString('fr-CA', { dateStyle: 'medium', timeStyle: 'short' }))} · ${S.lastRun.found} nouveau(x)` : 'Aucune recherche pour l\'instant';
+  const best = ready.sort((a, b) => b.score - a.score || b.n - a.n).slice(0, 8);
+  return `<div class="view">
+  <div class="card hero"><div class="row sb"><div><div class="mut tx2">${hello}</div><h1>${ready.length} prospect${ready.length > 1 ? 's' : ''} à contacter</h1>
+    <div class="mut">Objectif du jour: ${doneToday} / ${goal} contactés</div></div>
+    <div class="ring lg hi" style="--p:${Math.min(100, Math.round(doneToday / goal * 100))}"><span>${doneToday}</span></div></div>
+    <div class="stats"><div class="stat"><b>${c['nouveau']}</b><span>Nouveaux</span></div><div class="stat"><b>${c['contacté']}</b><span>Contactés</span></div>
+    <div class="stat"><b>${c['répondu']}</b><span>Réponses</span></div><div class="stat"><b>${c['client']}</b><span>Clients</span></div></div></div>
+  ${setup}
+  <div class="card"><div class="row sb"><div><h2>Trouver de nouveaux clients</h2><div class="mut">${last}</div></div>
+    <div class="stepper"><button data-act="step" data-d="-5" aria-label="Moins">−</button><b id="runN">${s.perRun}</b><button data-act="step" data-d="5" aria-label="Plus">+</button></div></div>
+    <div class="btns"><button class="primary block" data-act="run" ${RUN.active ? 'disabled' : ''}>${ic('zap')} Lancer la recherche</button></div>
+    <div class="mut" style="margin-top:8px">Garde l'écran allumé pendant la recherche. Les messages sont prêts tout de suite; l'IA les personnalise ensuite.${c.attente ? ` ${c.attente} prospect(s) en attente de personnalisation IA.` : ''}</div></div>
+  <div class="sec"><h2>Meilleures occasions</h2><a href="#tous" class="mut">Voir tout</a></div>
+  ${best.map(pcard).join('') || `<div class="card empty">${emptyArt}<div><b>Aucun prospect pour l'instant</b></div><div class="mut">Appuie sur « Lancer la recherche » ou ajoute un commerce avec le bouton +.</div></div>`}</div>`;
+}
+const FILTERS = [['tous', 'Tous'], ['nouveau', 'À contacter'], ['contacté', 'Contactés'], ['répondu', 'Réponses'], ['client', 'Clients'], ['rejeté', 'Rejetés']];
+let curFilter = 'tous', curSort = 'score', curQ = '', curTab = 'email';
+function listItems() {
   let items = S.prospects.slice();
-  if (mode === 'todo') items = items.filter((p) => p.status === 'nouveau' && p.analyzed);
-  else if (STATUSES.includes(mode)) items = items.filter((p) => p.status === mode);
-  if (q) { const ql = q.toLowerCase(); items = items.filter((p) => (p.name + ' ' + p.category + ' ' + p.address).toLowerCase().includes(ql)); }
-  items.sort((a, b) => b.score - a.score || b.n - a.n);
-  const chip = (m, label) => `<a class="chip ${mode === m ? 'on' : ''}" href="#${m}">${label}</a>`;
-  const noKey = !S.settings.geminiKey ? '<div class="warn">Pour commencer: va dans <a href="#reglages">Réglages</a> et ajoute ta clé Gemini gratuite.</div>' : '';
-  const last = S.lastRun ? `<div class="mut">Dernière recherche: ${h(new Date(S.lastRun.at).toLocaleString('fr-CA'))} — ${S.lastRun.found} nouveaux, ${S.lastRun.done} analysés</div>` : '';
-  return `${noKey}
-  <div class="row"><h1>${mode === 'todo' ? 'À contacter' : 'Prospects'}</h1>
-    <div class="row" style="gap:6px"><input type="number" id="runN" value="${S.settings.perRun}" min="1" max="50" style="width:72px" aria-label="Nombre">
-    <button class="primary" data-act="run" ${RUN.active ? 'disabled' : ''}>Lancer</button></div></div>${last}
-  <div class="chips">${chip('todo', `À contacter · ${S.prospects.filter((p) => p.status === 'nouveau' && p.analyzed).length}`)}
-    ${STATUSES.slice(1).map((s) => chip(s, `${s[0].toUpperCase() + s.slice(1)} · ${c[s]}`)).join('')}
-    ${c.en_attente ? `<span class="chip">⏳ ${c.en_attente} en attente d'analyse</span>` : ''}</div>
-  <input id="q" placeholder="Rechercher…" value="${h(q || '')}" data-act-input="search">
-  ${items.map((p) => `<a href="#p-${p.n}" style="color:inherit"><div class="card"><div class="row"><b>${h(p.name)}</b>
-    ${p.analyzed ? `<span class="badge ${scoreCls(p.score)}">${p.score}</span>` : '<span class="badge">en attente</span>'}</div>
-    <div class="mut">${h(p.category)}${p.address ? ' · ' + h(p.address) : ''}</div>
-    ${p.analysis?.resume ? `<div style="margin-top:6px">${h(p.analysis.resume)}</div>` : ''}
-    <div class="mut" style="margin-top:6px">${p.email ? '✉️ ' : ''}${p.facebook ? 'f ' : ''}${p.instagram ? '📷 ' : ''}${p.phone ? '📞 ' : ''}${p.status !== 'nouveau' ? '· ' + p.status : ''}</div></div></a>`).join('')
-    || '<div class="card mut">Rien ici pour l\'instant. Appuie sur « Lancer » pour chercher et analyser des commerces.</div>'}`;
+  if (curFilter !== 'tous') items = items.filter((p) => p.status === curFilter);
+  if (curQ) { const q = curQ.toLowerCase(); items = items.filter((p) => `${p.name} ${p.category} ${p.address}`.toLowerCase().includes(q)); }
+  if (curSort === 'nom') items.sort((a, b) => a.name.localeCompare(b.name, 'fr'));
+  else if (curSort === 'recent') items.sort((a, b) => b.n - a.n);
+  else items.sort((a, b) => b.score - a.score || b.n - a.n);
+  return items;
+}
+function plistHtml() {
+  const items = listItems();
+  return items.map(pcard).join('') || `<div class="card empty">${emptyArt}<div><b>Rien ici</b></div><div class="mut">Change le filtre ou lance une recherche.</div></div>`;
+}
+function viewList() {
+  const c = counts();
+  return `<div class="view"><h1>Prospects</h1>
+  <div class="search" style="margin-top:12px">${ic('search')}<input id="q" placeholder="Rechercher un nom, un type, une rue…" value="${h(curQ)}"></div>
+  <div class="chips">${FILTERS.map(([f, l]) => `<button class="chip ${curFilter === f ? 'on' : ''}" data-act="filter" data-f="${f}">${l}${f !== 'tous' ? ' · ' + c[f] : ' · ' + S.prospects.length}</button>`).join('')}</div>
+  <div class="row sb"><span class="mut">Trier par</span><select id="sort" style="width:auto"><option value="score" ${curSort === 'score' ? 'selected' : ''}>Meilleur score</option><option value="recent" ${curSort === 'recent' ? 'selected' : ''}>Plus récents</option><option value="nom" ${curSort === 'nom' ? 'selected' : ''}>Nom</option></select></div>
+  <div id="plist">${plistHtml()}</div></div>`;
 }
 function viewDetail(n) {
   const p = S.prospects.find((x) => x.n === n);
-  if (!p) return '<p>Prospect introuvable. <a href="#todo">Retour</a></p>';
-  const a = p.analysis || {}, d = p.drafts || {};
+  if (!p) return '<div class="view"><p>Prospect introuvable. <a href="#todo">Retour</a></p></div>';
+  const a = p.analysis || {}, d = p.drafts || localDrafts(p);
   const msgr = messengerUrl(p.facebook);
-  const mailto = p.email ? `mailto:${p.email}?subject=${encodeURIComponent(d.email_subject || '')}&body=${encodeURIComponent(d.email_body || '')}` : '';
-  return `<a href="#todo" class="mut">← Retour</a>
-  <div class="row"><h1>${h(p.name)}</h1>${p.analyzed ? `<span class="badge ${scoreCls(p.score)}">Score ${p.score}</span>` : ''}</div>
-  <div class="mut">${h(p.category)}${p.address ? ' · ' + h(p.address) : ''}</div>
-  <div class="btns">${p.website ? `<a class="btn" href="${h(p.website)}" target="_blank" rel="noopener">Site web</a>` : ''}
-    ${p.phone ? `<a class="btn" href="tel:${h(p.phone)}">📞 ${h(p.phone)}</a>` : ''}
-    ${p.facebook ? `<a class="btn" href="${h(p.facebook)}" target="_blank" rel="noopener">Facebook</a>` : ''}
-    ${p.instagram ? `<a class="btn" href="${h(p.instagram)}" target="_blank" rel="noopener">Instagram</a>` : ''}
-    <a class="btn" href="https://www.google.com/maps/search/${encodeURIComponent(p.name + ' ' + (p.address || 'Drummondville'))}" target="_blank" rel="noopener">Google Maps</a></div>
-  ${!p.analyzed ? `<div class="card">⏳ Analyse en attente${p.attempts >= 3 ? ' (3 échecs — vérifie ta clé Gemini)' : ''}.
-    <div class="btns"><button class="primary" data-act="reanalyze" data-n="${p.n}" ${RUN.active ? 'disabled' : ''}>Analyser maintenant</button></div></div>` : `
-  <div class="card"><h2>Analyse</h2><div>${h(a.resume)}</div>
-    ${a.besoins_video?.length ? `<ul>${a.besoins_video.map((b) => `<li>${h(b)}</li>`).join('')}</ul>` : ''}
-    ${a.angle ? `<div><b>Angle:</b> ${h(a.angle)}</div>` : ''}${a.raison_score ? `<div class="mut">Score: ${h(a.raison_score)}</div>` : ''}
-    ${a.canal ? `<div class="mut">Canal recommandé: ${h(a.canal)}</div>` : ''}${a.limites ? `<div class="mut">Limites: ${h(a.limites)}</div>` : ''}</div>
-  <div class="card"><h2>✉️ Courriel</h2>
-    ${p.email ? `<div class="mut">${h(p.email)}${p.emailGuess ? ' (trouvé par l\'IA — à vérifier)' : ''}</div>` : '<div class="mut">Aucun courriel trouvé.</div>'}
-    <label for="es">Objet</label><input id="es" value="${h(d.email_subject)}">
-    <label for="eb">Message</label><textarea id="eb" style="min-height:230px">${h(d.email_body)}</textarea>
-    <div class="btns"><button data-act="copy" data-id="eb">Copier le message</button>
-    ${mailto ? `<a class="btn primary" id="mailto" href="${h(mailto)}">Ouvrir dans mon courriel</a>` : ''}</div></div>
-  <div class="card"><h2>💬 Messenger / Instagram</h2><textarea id="dm">${h(d.dm)}</textarea>
-    <div class="btns"><button data-act="copy" data-id="dm">Copier le message</button>
-    ${msgr ? `<a class="btn primary" href="${h(msgr)}" target="_blank" rel="noopener">Ouvrir Messenger</a>` : ''}
-    ${p.instagram ? `<a class="btn primary" href="${h(p.instagram)}" target="_blank" rel="noopener">Ouvrir Instagram</a>` : ''}</div></div>
-  <div class="card"><h2>📞 Appel</h2><textarea id="cs">${h(d.call_script)}</textarea></div>
-  <div class="card"><h2>Notes</h2><textarea id="nt" style="min-height:70px">${h(p.notes)}</textarea>
-    <div class="btns"><button class="primary" data-act="savedraft" data-n="${p.n}">Enregistrer</button>
-    <button data-act="reanalyze" data-n="${p.n}" ${RUN.active ? 'disabled' : ''}>↻ Refaire l'analyse</button></div></div>`}
-  <div class="card"><h2>Statut: ${h(p.status)}</h2><div class="btns">
-    ${STATUSES.filter((s) => s !== p.status).map((s) => `<button data-act="status" data-n="${p.n}" data-s="${s}">${s === 'nouveau' ? 'Remettre à nouveau' : 'Marquer ' + s}</button>`).join('')}</div>
-    ${p.contactedAt ? `<div class="mut">Contacté le ${h(new Date(p.contactedAt).toLocaleString('fr-CA'))}</div>` : ''}
-    <div class="btns"><button data-act="delete" data-n="${p.n}" style="color:var(--bad)">Supprimer</button></div></div>`;
+  const q = (cond, inner) => (cond ? inner : '');
+  const hasKey = !!S.settings.geminiKey;
+  const qa = (icon, label, attrs, on) => `<${attrs.startsWith('href') ? 'a' : 'button'} class="btn qa ${on ? '' : 'off'}" ${attrs}>${ic(icon)}<span>${label}</span></${attrs.startsWith('href') ? 'a' : 'button'}>`;
+  return `<div class="view"><button class="back ghost sm" data-act="back" style="border:0;padding:4px 6px;min-height:32px">${ic('back', 's')} Retour</button>
+  <div class="card hero"><div class="row">${avatar(p, true)}<div class="grow"><h1 style="font-size:22px">${h(p.name)}</h1>
+    <div class="mut tx2">${h(p.category || 'Commerce')}${p.address ? ' · ' + h(p.address) : ''}</div></div>${ring(p, true)}</div>
+    <div class="quick">
+    ${qa('phone', 'Appeler', `href="tel:${h(p.phone)}"`, !!p.phone)}
+    ${qa('mail', 'Courriel', 'data-act="mail"', !!p.email)}
+    ${qa('msg', 'Messenger', `href="${h(msgr)}" target="_blank" rel="noopener"`, !!msgr)}
+    ${qa('insta', 'Instagram', `href="${h(p.instagram)}" target="_blank" rel="noopener"`, !!p.instagram)}
+    ${qa('globe', 'Site', `href="${h(p.website)}" target="_blank" rel="noopener"`, !!p.website)}
+    ${qa('pin', 'Carte', `href="https://www.google.com/maps/search/${encodeURIComponent(p.name + ' ' + (p.address || 'Drummondville'))}" target="_blank" rel="noopener"`, true)}</div>
+    ${q(p.email, `<div class="mut" style="margin-top:10px">${ic('mail', 's')} ${h(p.email)}${p.emailGuess ? ' · trouvé par l\'IA, à vérifier' : ''}</div>`)}
+    ${q(p.phone, `<div class="mut">${ic('phone', 's')} ${h(p.phone)}</div>`)}</div>
+
+  <div class="card"><div class="row sb"><h2>${p.ai ? 'Analyse IA' : 'Idée d\'approche'}</h2>${p.ai ? '<span class="tag ai">✨ IA</span>' : '<span class="tag tpl">Estimation</span>'}</div>
+    ${p.ai ? `<p>${h(a.resume)}</p>${a.besoins_video?.length ? `<ul>${a.besoins_video.map((b) => `<li>${h(b)}</li>`).join('')}</ul>` : ''}
+      ${a.angle ? `<p><b>Angle:</b> ${h(a.angle)}</p>` : ''}${a.raison_score ? `<div class="mut">Score ${p.score}: ${h(a.raison_score)}</div>` : ''}${a.limites ? `<div class="mut">Limites: ${h(a.limites)}</div>` : ''}`
+      : `<p>${h(hookFor(p).hook.replace(/^./, (x) => x.toUpperCase()))}.</p><div class="mut">Score estimé selon le type de commerce et ses coordonnées. L'analyse IA l'affinera.</div>
+      <div class="btns"><button class="primary" data-act="reanalyze" data-n="${p.n}" ${RUN.active || !hasKey ? 'disabled' : ''}>${ic('zap')} Analyser avec l'IA</button></div>`}</div>
+
+  <div class="card"><div class="row sb"><h2>Messages d'approche</h2>${srcTag(p)}</div>
+    <div class="seg" id="seg"><button data-act="tab" data-t="email" class="${curTab === 'email' ? 'on' : ''}">Courriel</button><button data-act="tab" data-t="dm" class="${curTab === 'dm' ? 'on' : ''}">Messenger / Insta</button><button data-act="tab" data-t="call" class="${curTab === 'call' ? 'on' : ''}">Appel</button></div>
+    <div class="panel ${curTab === 'email' ? 'on' : ''}" data-p="email"><input id="es" data-field="email_subject" placeholder="Objet" value="${h(d.email_subject)}">
+      <textarea id="eb" data-field="email_body" data-count="c_eb" style="min-height:260px;margin-top:8px">${h(d.email_body)}</textarea><div class="counter" id="c_eb">${wc(d.email_body)} mots</div>
+      <div class="btns"><button class="primary" data-act="mail" ${p.email ? '' : 'disabled'}>${ic('send')} Ouvrir dans mon courriel</button><button data-act="copy" data-id="eb">${ic('copy')} Copier</button></div>
+      ${p.email ? '' : '<div class="mut" style="margin-top:6px">Aucun courriel connu: copie le message et envoie-le par Messenger ou via le formulaire de son site.</div>'}</div>
+    <div class="panel ${curTab === 'dm' ? 'on' : ''}" data-p="dm"><textarea id="dm" data-field="dm" data-count="c_dm" style="min-height:170px">${h(d.dm)}</textarea><div class="counter" id="c_dm">${wc(d.dm)} mots</div>
+      <div class="btns">${q(msgr, `<button class="primary" data-act="copyopen" data-id="dm" data-url="${h(msgr)}">${ic('msg')} Copier et ouvrir Messenger</button>`)}
+      ${q(p.instagram, `<button class="${msgr ? '' : 'primary'}" data-act="copyopen" data-id="dm" data-url="${h(p.instagram)}">${ic('insta')} Copier et ouvrir Instagram</button>`)}
+      <button data-act="copy" data-id="dm">${ic('copy')} Copier</button></div></div>
+    <div class="panel ${curTab === 'call' ? 'on' : ''}" data-p="call"><textarea id="cs" data-field="call_script" style="min-height:200px">${h(d.call_script)}</textarea>
+      <div class="btns">${q(p.phone, `<a class="btn primary" href="tel:${h(p.phone)}">${ic('phone')} Appeler ${h(p.phone)}</a>`)}<button data-act="copy" data-id="cs">${ic('copy')} Copier</button></div></div>
+
+    <div class="ai-box"><div class="row sb"><b>✨ Écrire avec l'IA</b>${d.edited ? '<span class="tag">Modifié par toi</span>' : ''}</div>
+      <div class="mut" style="margin:4px 0 8px">Personnalise le message pour ${h(p.name)}. L'IA garde ta signature et la ligne « non merci ».</div>
+      <div class="grid2"><div><label for="g_tone" style="margin-top:4px">Ton</label><select id="g_tone">${Object.keys(TONES).map((k) => `<option value="${k}" ${S.settings.tone === k ? 'selected' : ''}>${{ chaleureux: 'Chaleureux', direct: 'Direct', court: 'Très court', decontracte: 'Décontracté' }[k]}</option>`).join('')}</select></div>
+      <div><label for="g_ins" style="margin-top:4px">Consigne (facultatif)</label><input id="g_ins" placeholder="ex.: parler de leur terrasse"></div></div>
+      <label class="ck"><input type="checkbox" id="g_web" ${p.website && hasKey ? '' : 'disabled'}> Consulter son site web avant d'écrire (plus lent)</label>
+      <div class="btns"><button class="primary" data-act="gen" data-k="current" ${RUN.active || !hasKey ? 'disabled' : ''}>${ic('zap')} Écrire ce message</button>
+      <button data-act="gen" data-k="tous" ${RUN.active || !hasKey ? 'disabled' : ''}>Tout réécrire</button>
+      <button class="ghost" data-act="tpl">${ic('refresh', 's')} Modèle sans IA</button></div>
+      ${hasKey ? '' : '<div class="mut" style="margin-top:8px">Ajoute ta clé Gemini dans <a href="#reglages">Réglages</a> pour activer l\'IA. Le modèle sans IA marche déjà.</div>'}</div></div>
+
+  <div class="card"><h2>Où en es-tu avec lui?</h2>
+    <div class="steps">${PIPE.map((s, i) => { const cur = PIPE.indexOf(p.status), on = p.status === s, done = cur > i;
+      return `<button class="${on ? 'on' : done ? 'done' : ''}" data-act="status" data-n="${p.n}" data-s="${s}"><b>${done ? '✓' : i + 1}</b>${s === 'nouveau' ? 'Nouveau' : s[0].toUpperCase() + s.slice(1)}</button>`; }).join('')}</div>
+    <div class="btns"><button class="sm ${p.status === 'rejeté' ? 'primary' : 'ghost danger'}" data-act="status" data-n="${p.n}" data-s="rejeté">Pas intéressé</button></div>
+    ${p.contactedAt ? `<div class="mut">Contacté le ${h(new Date(p.contactedAt).toLocaleString('fr-CA', { dateStyle: 'medium', timeStyle: 'short' }))}</div>` : ''}
+    <label for="nt">Notes</label><textarea id="nt" data-field="notes" style="min-height:80px" placeholder="Ce qu'il a répondu, quand relancer…">${h(p.notes)}</textarea>
+    <div class="btns"><button class="ghost danger sm" data-act="delete" data-n="${p.n}">${ic('trash', 's')} Supprimer ce prospect</button></div></div></div>`;
 }
 function viewAdd() {
-  return `<h1>Ajouter un prospect</h1><p class="mut">Pour une entreprise trouvée ailleurs. Elle est analysée tout de suite.</p>
-  <div class="card"><label>Nom *</label><input id="a_name"><label>Type d'entreprise</label><input id="a_cat" placeholder="ex.: salon de coiffure">
-  <div class="grid2"><div><label>Site web</label><input id="a_web" placeholder="https://"></div><div><label>Téléphone</label><input id="a_tel"></div>
+  return `<div class="view"><h1>Ajouter un prospect</h1><p class="mut">Un commerce trouvé ailleurs (Facebook, bouche à oreille…). Ses messages sont prêts tout de suite.</p>
+  <div class="card"><label>Nom *</label><input id="a_name" autocomplete="off"><label>Type d'entreprise</label><input id="a_cat" placeholder="ex.: salon de coiffure">
+  <div class="grid2"><div><label>Site web</label><input id="a_web" placeholder="https://"></div><div><label>Téléphone</label><input id="a_tel" inputmode="tel"></div>
   <div><label>Page Facebook</label><input id="a_fb"></div><div><label>Instagram</label><input id="a_ig"></div></div>
-  <label>Notes</label><textarea id="a_nt" style="min-height:80px"></textarea>
-  <div class="btns"><button class="primary" data-act="add">Ajouter et analyser</button></div></div>`;
+  <label>Courriel</label><input id="a_mail" inputmode="email"><label>Notes</label><textarea id="a_nt" style="min-height:80px"></textarea>
+  <div class="btns"><button class="primary block" data-act="add">${ic('plus')} Ajouter le prospect</button></div></div></div>`;
 }
 function viewSettings() {
   const s = S.settings, p = s.profile;
-  const ck = (id, v, label) => `<label class="ck"><input type="checkbox" id="${id}" ${v ? 'checked' : ''}> ${label}</label>`;
-  return `<h1>Réglages</h1>
-  <div class="card"><h2>1. Clé Gemini (gratuite)</h2>
-    <p class="mut">Va sur <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a>, connecte-toi avec ton compte Google, crée une clé et colle-la ici. Elle reste sur ton téléphone.</p>
+  const ck = (id, v, label) => `<label class="ck"><input type="checkbox" id="${id}" ${v ? 'checked' : ''}><span>${label}</span></label>`;
+  const sec = (n, title, body, open) => `<details class="set" ${open ? 'open' : ''}><summary><span class="n">${n}</span>${title}</summary><div class="in">${body}</div></details>`;
+  return `<div class="view"><h1>Réglages</h1>
+  ${sec(1, 'Clé Gemini (gratuite)', `<p class="mut">Va sur <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a>, connecte-toi avec Google, crée une clé et colle-la ici. Elle reste sur ton téléphone.</p>
     <input id="s_key" type="password" value="${h(s.geminiKey)}" placeholder="AIza…" autocomplete="off">
-    <div class="btns"><button data-act="testkey">Tester la clé et charger les modèles</button></div>
-    <label for="s_model">Modèle</label>
-    <select id="s_model">${(s.models.length ? s.models : [s.model]).filter(Boolean).map((m) => `<option ${m === s.model ? 'selected' : ''}>${h(m)}</option>`).join('') || '<option value="">(teste la clé d\'abord)</option>'}</select>
-    ${ck('s_tools', s.useTools, "Laisser l'IA consulter le site web du commerce et chercher sur le web (meilleur, mais plus lent et soumis aux limites gratuites)")}</div>
-  <div class="card"><h2>2. Ton entreprise</h2>
-    <label>Nom</label><input id="p_business_name" value="${h(p.business_name)}">
+    <div class="btns"><button data-act="testkey">${ic('check', 's')} Tester la clé et charger les modèles</button></div>
+    <label for="s_model">Modèle</label><select id="s_model">${(s.models.length ? s.models : [s.model]).filter(Boolean).map((m) => `<option ${m === s.model ? 'selected' : ''}>${h(m)}</option>`).join('') || '<option value="">(teste la clé d\'abord)</option>'}</select>
+    ${ck('s_auto', s.autoModel, 'Changer automatiquement de modèle si la limite gratuite est atteinte (recommandé)')}`, !s.geminiKey)}
+  ${sec(2, 'Ton entreprise', `<label>Nom</label><input id="p_business_name" value="${h(p.business_name)}">
     <label>Site web</label><input id="p_website" value="${h(p.website)}">
+    <label>Ta phrase de présentation (utilisée dans les messages)</label><textarea id="p_pitch" style="min-height:70px">${h(p.pitch)}</textarea>
     <label>Services offerts</label><textarea id="p_services">${h(p.services)}</textarea>
-    <label>Offre / angle commercial</label><textarea id="p_offer">${h(p.offer)}</textarea>
-    <label>Ton des messages</label><textarea id="p_tone" style="min-height:60px">${h(p.tone)}</textarea>
-    <label>Signature (ton nom, ton numéro)</label><textarea id="p_signature" style="min-height:90px">${h(p.signature)}</textarea>
-    ${ck('s_vous', s.vouvoiement, 'Vouvoyer les prospects')}</div>
-  <div class="card"><h2>3. Recherche</h2>
-    <div class="grid2"><div><label>Prospects par lancement</label><input type="number" id="s_per" value="${s.perRun}" min="1" max="50"></div>
-    <div><label>Pause entre analyses (sec)</label><input type="number" id="s_delay" value="${s.delaySec}" min="2" max="60"></div></div>
+    <label>Offre / angle commercial</label><textarea id="p_offer" style="min-height:80px">${h(p.offer)}</textarea>
+    <label>Style d'écriture</label><textarea id="p_tone" style="min-height:70px">${h(p.tone)}</textarea>
+    <label>Signature (ton nom, ton numéro)</label><textarea id="p_signature" style="min-height:100px">${h(p.signature)}</textarea>`, false)}
+  ${sec(3, 'Messages', `<label for="s_tone">Ton par défaut</label><select id="s_tone">${Object.keys(TONES).map((k) => `<option value="${k}" ${s.tone === k ? 'selected' : ''}>${{ chaleureux: 'Chaleureux', direct: 'Direct', court: 'Très court', decontracte: 'Décontracté' }[k]}</option>`).join('')}</select>
+    ${ck('s_vous', s.vouvoiement, 'Vouvoyer les prospects')}
+    <label for="s_goal">Objectif quotidien (prospects à contacter)</label><input type="number" id="s_goal" value="${s.dailyGoal}" min="1" max="100" inputmode="numeric">
+    <div class="mut" style="margin-top:8px">Après avoir changé la signature ou le vouvoiement, ouvre un prospect et appuie sur « Modèle sans IA » ou « Tout réécrire ».</div>`, false)}
+  ${sec(4, 'Recherche', `<div class="grid2"><div><label>Prospects par lancement</label><input type="number" id="s_per" value="${s.perRun}" min="1" max="50" inputmode="numeric"></div>
+    <div><label>Pause entre analyses (sec)</label><input type="number" id="s_delay" value="${s.delaySec}" min="12" max="60" inputmode="numeric"></div></div>
     <label>Villes (une par ligne, nom exact comme sur OpenStreetMap)</label><textarea id="s_areas" style="min-height:70px">${h(s.areas.join('\n'))}</textarea>
     <label>Catégories</label>${Object.keys(GROUPS).map((g, i) => ck('g_' + i, s.groups.includes(g), h(g))).join('')}
     ${ck('s_nocontact', s.includeNoContact, 'Inclure les commerces sans aucune coordonnée')}
-    <label>Noms à ignorer (chaînes)</label><textarea id="s_excl" style="min-height:100px">${h(s.exclude.join('\n'))}</textarea></div>
-  <div class="btns"><button class="primary" data-act="savesettings">Enregistrer</button></div>
-  <div class="card"><h2>Sauvegarde</h2><p class="mut">Tes données sont dans ce navigateur. Exporte une copie de temps en temps.</p>
-    <div class="btns"><button data-act="export">Exporter</button><label class="btn" style="margin:0">Importer<input type="file" id="imp" accept=".json" hidden></label></div></div>`;
+    <label>Noms à ignorer (chaînes)</label><textarea id="s_excl" style="min-height:110px">${h(s.exclude.join('\n'))}</textarea>`, false)}
+  ${sec(5, 'Avancé', `${ck('s_tools', s.useTools, "Laisser l'IA consulter le site web et chercher sur le web pendant l'analyse (plus lent, utilise plus du quota gratuit)")}`, false)}
+  <div class="btns"><button class="primary block" data-act="savesettings">${ic('check')} Enregistrer</button></div>
+  ${sec(6, 'Sauvegarde', `<p class="mut">Tes données sont dans ce navigateur. Exporte une copie de temps en temps.</p>
+    <div class="btns"><button data-act="export">Exporter</button><label class="btn" style="margin:0">Importer<input type="file" id="imp" accept=".json" hidden></label></div>`, false)}</div>`;
 }
 
-/* ---------- rendu et événements ---------- */
-let curMode = 'todo', curQ = '';
+/* ---------- rendu ---------- */
+function paintStatus() {
+  const n = S.prospects.filter((p) => p.status === 'nouveau').length;
+  $('status').innerHTML = RUN.active ? '<span class="pill live"><span class="dot"></span>En cours</span>' : `<span class="pill">🎯 ${n}</span>`;
+}
+function paintRun() {
+  const b = $('runbox');
+  if (!b) return;
+  if (!RUN.active && !RUN.log.length) { b.innerHTML = ''; return; }
+  const pct = RUN.total ? Math.round(RUN.done / RUN.total * 100) : 0;
+  b.innerHTML = `<div class="runcard"><div class="row sb"><b>${RUN.active ? '⏳ ' + h(RUN.label || 'En cours') : 'Dernière exécution'}</b>
+    ${RUN.active ? `<button class="sm" data-act="stop">${ic('stop', 's')} Arrêter</button>` : '<button class="sm ghost" data-act="clearlog">Fermer</button>'}</div>
+    ${RUN.total ? `<div class="bar"><i style="width:${pct}%"></i></div><div class="mut">${RUN.done} / ${RUN.total} personnalisés par l'IA</div>` : ''}
+    <details><summary>Voir le détail</summary><div class="log">${h(RUN.log.join('\n'))}</div></details></div>`;
+  const l = b.querySelector('.log'); if (l) l.scrollTop = l.scrollHeight;
+  paintStatus();
+}
 function render() {
   const hash = location.hash.replace('#', '') || 'todo';
-  document.querySelectorAll('nav a').forEach((a) => a.classList.toggle('on', a.dataset.nav === hash.split('-')[0] || (a.dataset.nav === 'todo' && (STATUSES.includes(hash)))));
+  const tabs = [['todo', 'home', "Aujourd'hui"], ['tous', 'users', 'Prospects'], ['ajouter', 'plus', ''], ['reglages', 'sliders', 'Réglages']];
+  const act = hash.startsWith('p-') ? 'tous' : hash;
+  $('tabs').innerHTML = tabs.map(([k, i, l]) => (k === 'ajouter'
+    ? `<a class="fab ${act === k ? 'on' : ''}" href="#ajouter" aria-label="Ajouter">${ic(i)}</a>`
+    : `<a class="${act === k ? 'on' : ''}" href="#${k}">${ic(i)}<span>${l}</span></a>`)).join('');
   let html;
   if (hash.startsWith('p-')) html = viewDetail(parseInt(hash.slice(2), 10));
   else if (hash === 'ajouter') html = viewAdd();
   else if (hash === 'reglages') html = viewSettings();
-  else { curMode = hash === 'tous' ? 'tous' : hash; html = viewList(curMode, curQ); }
+  else if (hash === 'tous') html = viewList();
+  else html = viewToday();
   $('app').innerHTML = html;
-  paintRun();
+  paintRun(); paintStatus();
 }
-window.addEventListener('hashchange', () => { curQ = ''; render(); window.scrollTo(0, 0); });
+window.addEventListener('hashchange', () => { render(); window.scrollTo(0, 0); });
 
+/* ---------- événements ---------- */
 const val = (id) => ($(id) ? $(id).value : '');
+const mailtoFor = (p) => `mailto:${p.email}?subject=${encodeURIComponent(val('es') || p.drafts?.email_subject || '')}&body=${encodeURIComponent(val('eb') || p.drafts?.email_body || '')}`;
+const curP = () => { const m = /^p-(\d+)$/.exec(location.hash.slice(1)); return m ? S.prospects.find((x) => x.n === parseInt(m[1], 10)) : null; };
+let saveT;
 document.addEventListener('input', (e) => {
-  if (e.target.id === 'q') { curQ = e.target.value; const pos = curQ.length; render(); const q = $('q'); q.focus(); q.setSelectionRange(pos, pos); }
+  const t = e.target;
+  if (t.id === 'q') { curQ = t.value; $('plist').innerHTML = plistHtml(); return; }
+  if (t.dataset.count && $(t.dataset.count)) $(t.dataset.count).textContent = wc(t.value) + ' mots';
+  const f = t.dataset.field, p = curP();
+  if (f && p) {
+    if (f === 'notes') p.notes = t.value;
+    else { p.drafts = p.drafts || localDrafts(p); p.drafts[f] = t.value; p.drafts.edited = true; }
+    clearTimeout(saveT); saveT = setTimeout(save, 400);
+  }
 });
 document.addEventListener('change', async (e) => {
+  if (e.target.id === 'sort') { curSort = e.target.value; $('plist').innerHTML = plistHtml(); return; }
   if (e.target.id !== 'imp' || !e.target.files[0]) return;
   try {
     const data = JSON.parse(await e.target.files[0].text());
@@ -509,57 +776,80 @@ document.addEventListener('click', async (e) => {
   const b = e.target.closest('[data-act]');
   if (!b) return;
   const act = b.dataset.act, n = parseInt(b.dataset.n, 10);
-  const p = S.prospects.find((x) => x.n === n);
-  if (act === 'run') { const k = Math.max(1, Math.min(50, parseInt(val('runN'), 10) || S.settings.perRun)); runBatch(k); }
-  else if (act === 'stop') { RUN.stop = true; }
-  else if (act === 'clearlog') { RUN.log = []; paintRun(); }
-  else if (act === 'copy') {
-    try { await navigator.clipboard.writeText(val(b.dataset.id)); toast('Copié ✓'); } catch (err) { const t = $(b.dataset.id); t.select(); toast('Sélectionné: copie manuellement'); }
-  }
-  else if (act === 'status' && p) {
-    p.status = b.dataset.s; if (p.status === 'contacté') p.contactedAt = new Date().toISOString();
-    save(); if (p.status === 'contacté' || p.status === 'rejeté') location.hash = '#todo'; else render();
-  }
-  else if (act === 'savedraft' && p) {
-    Object.assign(p.drafts, { email_subject: val('es'), email_body: val('eb'), dm: val('dm'), call_script: val('cs') });
-    p.notes = val('nt'); save(); toast('Enregistré ✓'); render();
-  }
-  else if (act === 'delete' && p) { if (confirm('Supprimer ce prospect?')) { S.prospects = S.prospects.filter((x) => x !== p); save(); location.hash = '#todo'; } }
-  else if (act === 'reanalyze' && p) {
-    if (RUN.active) return;
-    RUN.active = true; RUN.stop = false; RUN.log = []; keepAwake(true); log('Analyse: ' + p.name); render();
-    try { await analyzeProspect(p); log('Terminé.'); } catch (err) { log('Erreur: ' + err.message); p.attempts++; }
-    RUN.active = false; save(); keepAwake(false); render();
-  }
-  else if (act === 'add') {
-    const name = val('a_name').trim(); if (!name) { toast('Le nom est requis'); return; }
-    const np = newProspect({ osm: 'man:' + Date.now(), name, category: val('a_cat').trim(), phone: val('a_tel').trim(), website: webUrl(val('a_web')),
-      facebook: fbUrl(val('a_fb')), instagram: igUrl(val('a_ig')), email: '', address: '', notes: val('a_nt').trim() });
-    S.prospects.push(np); S.seen[np.osm] = 1; save(); location.hash = '#p-' + np.n;
-    if (S.settings.geminiKey && !RUN.active) { RUN.active = true; RUN.stop = false; RUN.log = []; keepAwake(true); log('Analyse: ' + np.name); render();
-      try { await analyzeProspect(np); log('Terminé.'); } catch (err) { log('Erreur: ' + err.message); np.attempts++; }
-      RUN.active = false; save(); keepAwake(false); render(); }
-  }
-  else if (act === 'testkey') {
-    S.settings.geminiKey = val('s_key').trim(); save();
-    b.disabled = true; b.textContent = 'Test en cours…';
-    try { const l = await loadModels(); toast(`Clé valide ✓ (${l.length} modèles)`); } catch (err) { toast(err.message); }
-    render();
-  }
-  else if (act === 'savesettings') {
-    const s = S.settings;
-    s.geminiKey = val('s_key').trim(); s.model = val('s_model') || s.model; s.useTools = $('s_tools').checked; s.vouvoiement = $('s_vous').checked;
-    s.perRun = Math.max(1, Math.min(50, parseInt(val('s_per'), 10) || 10)); s.delaySec = Math.max(2, Math.min(60, parseInt(val('s_delay'), 10) || 8));
-    s.areas = lines(val('s_areas')); s.exclude = lines(val('s_excl')); s.includeNoContact = $('s_nocontact').checked;
-    s.groups = Object.keys(GROUPS).filter((g, i) => $('g_' + i).checked);
-    for (const k of Object.keys(s.profile)) if ($('p_' + k)) s.profile[k] = val('p_' + k).trim();
-    save(); toast('Réglages enregistrés ✓');
-  }
-  else if (act === 'export') {
-    const blob = new Blob([JSON.stringify(S, null, 1)], { type: 'application/json' });
-    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'prospection-' + new Date().toISOString().slice(0, 10) + '.json'; a.click();
+  const p = Number.isNaN(n) ? curP() : S.prospects.find((x) => x.n === n);
+  switch (act) {
+    case 'run': runBatch(S.settings.perRun); break;
+    case 'step': S.settings.perRun = Math.max(1, Math.min(50, S.settings.perRun + parseInt(b.dataset.d, 10))); save(); $('runN').textContent = S.settings.perRun; break;
+    case 'stop': RUN.stop = true; break;
+    case 'clearlog': RUN.log = []; paintRun(); break;
+    case 'back': if (history.length > 1) history.back(); else location.hash = '#todo'; break;
+    case 'filter': curFilter = b.dataset.f; render(); break;
+    case 'tab': {
+      curTab = b.dataset.t;
+      document.querySelectorAll('#seg button').forEach((x) => x.classList.toggle('on', x.dataset.t === curTab));
+      document.querySelectorAll('.panel').forEach((x) => x.classList.toggle('on', x.dataset.p === curTab));
+      break;
+    }
+    case 'copy': {
+      try { await navigator.clipboard.writeText(val(b.dataset.id)); toast('Copié ✓'); } catch (err) { $(b.dataset.id).select(); toast('Sélectionné: copie-le manuellement'); }
+      break;
+    }
+    case 'copyopen': {
+      const text = val(b.dataset.id);
+      try { navigator.clipboard.writeText(text).then(() => toast('Message copié: colle-le dans la conversation ✓', 3500)).catch(() => toast('Copie manuelle nécessaire')); } catch (err) { /* ignore */ }
+      window.open(b.dataset.url, '_blank', 'noopener');
+      break;
+    }
+    case 'mail': if (p && p.email) location.href = mailtoFor(p); break;
+    case 'status':
+      if (!p) break;
+      p.status = b.dataset.s; if (p.status === 'contacté') { p.contactedAt = new Date().toISOString(); toast('Bravo, un de plus ✓'); }
+      save(); render(); break;
+    case 'delete':
+      if (p && confirm('Supprimer ce prospect?')) { S.prospects = S.prospects.filter((x) => x !== p); save(); location.hash = '#todo'; } break;
+    case 'tpl':
+      if (p && (!p.drafts?.edited || confirm('Remplacer tes modifications par le modèle?'))) { p.drafts = localDrafts(p); save(); render(); toast('Modèle appliqué'); } break;
+    case 'reanalyze': if (p) await busy('Analyse: ' + p.name, () => analyzeProspect(p)); break;
+    case 'gen': {
+      if (!p) break;
+      const k = b.dataset.k === 'tous' ? 'tous' : { email: 'courriel', dm: 'dm', call: 'appel' }[curTab];
+      const opts = { tone: val('g_tone') || S.settings.tone, instruction: val('g_ins').trim(), web: !!$('g_web')?.checked, kinds: k };
+      const ok = await busy('Rédaction pour ' + p.name, () => writeMessages(p, opts));
+      if (ok) toast('Message réécrit ✨');
+      break;
+    }
+    case 'add': {
+      const name = val('a_name').trim(); if (!name) { toast('Le nom est requis'); break; }
+      const np = newProspect({ osm: 'man:' + Date.now(), name, category: val('a_cat').trim(), phone: val('a_tel').trim(), website: webUrl(val('a_web')),
+        facebook: fbUrl(val('a_fb')), instagram: igUrl(val('a_ig')), email: val('a_mail').trim(), address: '', notes: val('a_nt').trim() });
+      S.prospects.push(np); S.seen[np.osm] = 1; save(); location.hash = '#p-' + np.n; toast('Prospect ajouté ✓');
+      break;
+    }
+    case 'testkey': {
+      S.settings.geminiKey = val('s_key').trim(); save();
+      b.disabled = true; b.textContent = 'Test en cours…';
+      try { const l = await loadModels(); toast(`Clé valide ✓ (${l.length} modèles)`); } catch (err) { toast(err.message, 4000); }
+      render(); break;
+    }
+    case 'savesettings': {
+      const s = S.settings;
+      s.geminiKey = val('s_key').trim(); s.model = val('s_model') || s.model; s.autoModel = $('s_auto').checked; s.useTools = $('s_tools').checked;
+      s.vouvoiement = $('s_vous').checked; s.tone = val('s_tone');
+      s.dailyGoal = Math.max(1, Math.min(100, parseInt(val('s_goal'), 10) || 5));
+      s.perRun = Math.max(1, Math.min(50, parseInt(val('s_per'), 10) || 10)); s.delaySec = Math.max(12, Math.min(60, parseInt(val('s_delay'), 10) || 12));
+      s.areas = lines(val('s_areas')); s.exclude = lines(val('s_excl')); s.includeNoContact = $('s_nocontact').checked;
+      s.groups = Object.keys(GROUPS).filter((g, i) => $('g_' + i).checked);
+      for (const k of Object.keys(s.profile)) if ($('p_' + k)) s.profile[k] = val('p_' + k).trim();
+      save(); toast('Réglages enregistrés ✓'); break;
+    }
+    case 'export': {
+      const blob = new Blob([JSON.stringify(S, null, 1)], { type: 'application/json' });
+      const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'prospection-' + new Date().toISOString().slice(0, 10) + '.json'; a.click();
+      break;
+    }
+    default: break;
   }
 });
 
-if (typeof window !== 'undefined') window.PN = { get S() { return S; }, runBatch, extractJson, overpassQuery, fromOsm, cleanResult, pickDefault, messengerUrl, RUN };
+if (typeof window !== 'undefined') window.PN = { get S() { return S; }, runBatch, busy, extractJson, overpassQuery, fromOsm, cleanResult, pickDefault, messengerUrl, localDrafts, heuristicScore, hookFor, writeMessages, analyzeProspect, modelChain, newProspect, RUN, render };
 render();
