@@ -3,7 +3,7 @@
    Commerces: OpenStreetMap (Overpass). IA: Gemini (palier gratuit). Données: stockées sur ton téléphone. */
 
 const KEY = 'pn_data_v1';
-const OVERPASS = ['https://overpass-api.de/api/interpreter', 'https://overpass.kumi.systems/api/interpreter'];
+const OVERPASS = ['https://overpass-api.de/api/interpreter', 'https://overpass.kumi.systems/api/interpreter', 'https://overpass.private.coffee/api/interpreter'];
 const GEMINI = 'https://generativelanguage.googleapis.com/v1beta';
 const STATUSES = ['nouveau', 'contacté', 'répondu', 'client', 'rejeté'];
 
@@ -81,19 +81,26 @@ function isSocial(u) { return /facebook\.com|instagram\.com|tiktok\.com|linkedin
 /* ---------- OpenStreetMap ---------- */
 function overpassQuery(area, filters) {
   const a = String(area).replace(/["\\]/g, '');
-  const parts = filters.map((f) => `nwr(area.a)${f}["name"];`).join('');
-  return `[out:json][timeout:60];area["boundary"="administrative"]["name"="${a}"]->.a;(${parts});out tags center 300;`;
+  const parts = filters.map((f) => `nwr${f}["name"](area.a);`).join('');
+  return `[out:json][timeout:40][maxsize:67108864];area["boundary"="administrative"]["name"="${a}"]->.a;(${parts});out tags center 150;`;
 }
 async function overpass(q) {
-  let err;
+  const errs = [];
   for (const u of OVERPASS) {
     try {
       const r = await fetch(u, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'data=' + encodeURIComponent(q) });
-      if (!r.ok) throw new Error('Overpass ' + r.status);
-      return (await r.json()).elements || [];
-    } catch (e) { err = e; }
+      const txt = await r.text();
+      if (!r.ok) throw new Error('code ' + r.status);
+      if (txt.trimStart()[0] !== '{') { // page d'erreur (XML/HTML) au lieu de JSON
+        const msg = txt.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').match(/(runtime error[^.]*|timed out|too busy|rate_limited|parse error[^.]*)/i);
+        throw new Error(msg ? msg[0].trim() : 'réponse illisible');
+      }
+      const j = JSON.parse(txt);
+      if (j.remark && /error|timed out|out of memory/i.test(j.remark) && !(j.elements || []).length) throw new Error(j.remark.slice(0, 80));
+      return j.elements || [];
+    } catch (e) { errs.push(new URL(u).hostname + ': ' + e.message); await sleep(1500); }
   }
-  throw err;
+  throw new Error(errs.join(' | '));
 }
 function fromOsm(el, cfg) {
   const t = el.tags || {};
@@ -141,7 +148,9 @@ async function discover(n) {
     S.comboIdx = (S.comboIdx + 1) % combos.length; save();
     log(`Recherche: ${g} — ${a}`);
     try {
-      for (const el of await overpass(overpassQuery(a, GROUPS[g]))) {
+      const els = await overpass(overpassQuery(a, GROUPS[g]));
+      if (!els.length) log('Aucun résultat (vérifie le nom exact de la ville dans Réglages).');
+      for (const el of els) {
         const p = fromOsm(el, cfg);
         if (!p || S.seen[p.osm]) continue;
         S.seen[p.osm] = 1;
