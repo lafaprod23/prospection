@@ -708,8 +708,13 @@ function viewSettings() {
     <label>Noms à ignorer (chaînes)</label><textarea id="s_excl" style="min-height:110px">${h(s.exclude.join('\n'))}</textarea>`, false)}
   ${sec(5, 'Avancé', `${ck('s_tools', s.useTools, "Laisser l'IA consulter le site web et chercher sur le web pendant l'analyse (plus lent, utilise plus du quota gratuit)")}`, false)}
   <div class="btns"><button class="primary block" data-act="savesettings">${ic('check')} Enregistrer</button></div>
-  ${sec(6, 'Sauvegarde', `<p class="mut">Tes données sont dans ce navigateur. Exporte une copie de temps en temps.</p>
-    <div class="btns"><button data-act="export">Exporter</button><label class="btn" style="margin:0">Importer<input type="file" id="imp" accept=".json" hidden></label></div>`, false)}</div>`;
+  ${sec(6, 'Sauvegarde et remise à zéro', `<p class="mut">Tes données sont dans ce navigateur. Exporte une copie de temps en temps.</p>
+    <div class="btns"><button data-act="export">Exporter</button><label class="btn" style="margin:0">Importer<input type="file" id="imp" accept=".json" hidden></label></div>
+    <h3 style="margin-top:20px">Recommencer à zéro</h3>
+    <p class="mut">Efface les prospects trouvés et repart de la première catégorie. Tes réglages et ta clé Gemini restent.</p>
+    ${ck('r_keep', true, 'Garder les prospects déjà contactés, en réponse ou clients')}
+    <div class="btns"><button class="danger" data-act="resetsearch">${ic('refresh', 's')} Recommencer les recherches</button>
+    <button class="ghost danger" data-act="resetall">${ic('trash', 's')} Tout effacer, réglages inclus</button></div>`, false)}</div>`;
 }
 
 /* ---------- rendu ---------- */
@@ -846,6 +851,19 @@ document.addEventListener('click', async (e) => {
       const blob = new Blob([JSON.stringify(S, null, 1)], { type: 'application/json' });
       const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'prospection-' + new Date().toISOString().slice(0, 10) + '.json'; a.click();
       break;
+    }
+    case 'resetsearch': {
+      const kept = $('r_keep')?.checked ? S.prospects.filter((x) => x.status !== 'nouveau') : [];
+      const gone = S.prospects.length - kept.length;
+      if (!confirm(`Supprimer ${gone} prospect(s) et recommencer les recherches du début?\nConseil: exporte d'abord une sauvegarde.`)) break;
+      S.prospects = kept; S.seen = {}; kept.forEach((x) => { S.seen[x.osm] = 1; });
+      S.comboIdx = 0; S.lastRun = null; save();
+      RUN.log = []; toast('Recherches remises à zéro ✓'); location.hash = '#todo'; render(); break;
+    }
+    case 'resetall': {
+      if (!confirm('Tout effacer: prospects, réglages et clé Gemini?')) break;
+      if (!confirm('Dernière confirmation: cette action est définitive.')) break;
+      S = defaults(); RUN.log = []; save(); toast('Tout a été effacé'); location.hash = '#todo'; render(); break;
     }
     default: break;
   }
