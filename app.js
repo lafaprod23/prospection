@@ -3,7 +3,11 @@
    Commerces: OpenStreetMap (Overpass). IA: Gemini (palier gratuit). Données: stockées sur ton téléphone. */
 
 const KEY = 'pn_data_v1';
-const OVERPASS = ['https://overpass-api.de/api/interpreter', 'https://overpass.kumi.systems/api/interpreter', 'https://overpass.private.coffee/api/interpreter'];
+const OVERPASS = [
+  'https://overpass-api.de/api/interpreter', 'https://lz4.overpass-api.de/api/interpreter', 'https://z.overpass-api.de/api/interpreter',
+  'https://overpass.private.coffee/api/interpreter', 'https://overpass.kumi.systems/api/interpreter',
+  'https://overpass.openstreetmap.fr/api/interpreter', 'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
+];
 const GEMINI = 'https://generativelanguage.googleapis.com/v1beta';
 const STATUSES = ['nouveau', 'contacté', 'répondu', 'client', 'rejeté'];
 
@@ -158,7 +162,10 @@ async function discover(n) {
         found++;
       }
       save();
-    } catch (e) { log('Erreur OpenStreetMap: ' + e.message); }
+    } catch (e) {
+      log('OpenStreetMap est indisponible en ce moment (' + e.message.slice(0, 160) + '). Réessaie dans quelques minutes, ou ajoute des prospects avec le bouton +.');
+      break;
+    }
     await sleep(1500);
   }
   return found;
