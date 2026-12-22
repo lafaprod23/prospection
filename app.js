@@ -2,7 +2,7 @@
 /* Prospection de nuit — version mobile gratuite.
    Commerces: OpenStreetMap (Overpass). IA: Gemini (palier gratuit). Données: sur ton téléphone. */
 
-const APP_VERSION = '3.0.0', APP_DATE = '2026-12-22';
+const APP_VERSION = '3.1.0', APP_DATE = '2026-12-22';
 const KEY = 'pn_data_v1';
 const OVERPASS = [
   'https://overpass-api.de/api/interpreter', 'https://lz4.overpass-api.de/api/interpreter', 'https://z.overpass-api.de/api/interpreter',
@@ -47,7 +47,7 @@ function defaults() {
   return {
     settings: {
       geminiKey: '', model: '', models: [], useTools: false, autoModel: true, perRun: 10, delaySec: 12, dailyGoal: 5,
-      includeNoContact: false, newDays: 180, autoDeep: true, webModel: '', tone: 'chaleureux',
+      includeNoContact: false, newDays: 180, autoDeep: true, keys: { groq: '', mistral: '', openrouter: '' }, tone: 'chaleureux',
       areas: ['Drummondville'], groups: Object.keys(GROUPS), exclude: EXCLUDE, vouvoiement: true,
       profile: {
         business_name: 'Studio RDP', website: 'https://www.lamaisonrdp.com',
@@ -57,12 +57,12 @@ function defaults() {
         tone: 'Chaleureux, direct, humain, québécois naturel. Pas de jargon marketing.',
       },
     },
-    prospects: [], seen: {}, comboIdx: 0, nextN: 1, lastRun: null, agents: [], activeAgent: '',
+    prospects: [], seen: {}, comboIdx: 0, nextN: 1, lastRun: null, agents: [], activeAgent: '', ai: { cool: {}, use: {}, lim: {}, bad: {}, list: {} },
   };
 }
 function normalize(s) {
   const d = defaults();
-  return { ...d, ...s, settings: { ...d.settings, ...(s.settings || {}), profile: { ...d.settings.profile, ...((s.settings || {}).profile || {}) } } };
+  return { ...d, ...s, settings: { ...d.settings, ...(s.settings || {}), keys: { ...d.settings.keys, ...((s.settings || {}).keys || {}) }, profile: { ...d.settings.profile, ...((s.settings || {}).profile || {}) } }, ai: { ...d.ai, ...(s.ai || {}) } };
 }
 function loadState() {
   let s = {};
@@ -477,84 +477,209 @@ function extractJson(text) {
   }
   throw new Error('aucun JSON valide dans la réponse');
 }
-const LAST = { sources: [], grounded: false };
-async function gemini(system, user, tools, model, maxAttempts = 3) {
-  const key = S.settings.geminiKey;
-  if (!key || !model) throw fatal('Clé Gemini ou modèle manquant (Réglages).');
-  const body = {
-    systemInstruction: { parts: [{ text: system }] },
-    contents: [{ role: 'user', parts: [{ text: user }] }],
-    generationConfig: { temperature: 0.8, maxOutputTokens: 8192 },
-  };
-  if (tools) body.tools = Array.isArray(tools) ? tools.map((k) => ({ [k]: {} })) : [{ url_context: {} }, { google_search: {} }];
-  let lastRate = '';
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    const r = await fetch(`${GEMINI}/models/${encodeURIComponent(model)}:generateContent`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key }, body: JSON.stringify(body),
-    });
-    if (r.ok) {
-      const j = await r.json();
-      const gm = (j.candidates || [])[0]?.groundingMetadata || {};
-      LAST.sources = (gm.groundingChunks || []).map((c) => c.web).filter((w) => w && /^https?:/.test(w.uri || ''));
-      LAST.grounded = LAST.sources.length > 0;
-      const text = ((j.candidates || [])[0]?.content?.parts || []).map((p) => p.text || '').join('');
-      if (!text) throw new Error('Réponse vide' + (j.promptFeedback?.blockReason ? ' (' + j.promptFeedback.blockReason + ')' : ''));
-      return text;
-    }
-    const e = await r.json().catch(() => ({}));
-    const msg = e.error?.message || r.statusText;
-    if (r.status === 429) {
-      const raw = JSON.stringify(e);
-      const ids = [...new Set([...raw.matchAll(/"quotaId":\s*"([^"]+)"/g)].map((m) => m[1]))].join(', ');
-      if (/PerDay|daily/i.test(raw)) throw fatal(`Quota quotidien atteint pour ${model} (${ids || 'par jour'}).`, true);
-      if (/limit:\s*0\b/.test(raw)) throw fatal(`${model} n'est pas offert gratuitement (limite 0).`, true);
-      const m = /"retryDelay":\s*"(\d+(?:\.\d+)?)s"/.exec(raw);
-      const wait = Math.min(90, (m ? parseFloat(m[1]) : 30) + 2);
-      lastRate = ids || String(msg).slice(0, 120);
-      if (attempt + 1 >= maxAttempts) break;
-      log(`Limite atteinte sur ${model}, pause de ${Math.round(wait)} s…`);
-      await sleep(wait * 1000);
-      if (RUN.stop) throw fatal('Arrêté.');
-      continue;
-    }
-    if (r.status === 404) { const er = new Error(`Modèle introuvable: ${model}`); er.modelIssue = true; throw er; }
-    if (r.status === 403 || (r.status === 400 && /API key/i.test(msg))) throw fatal('Clé Gemini refusée: ' + msg);
-    if (r.status >= 500) { await sleep(5000); continue; }
-    const er = new Error(msg); er.status = r.status; throw er;
-  }
-  const er = new Error(`Limite de vitesse atteinte sur ${model} (${lastRate}).`);
-  er.rate = true; throw er;
+// ---------- IA: plusieurs services gratuits, avec relève automatique ----------
+const LAST = { sources: [], grounded: false, toolText: '', route: '' };
+const PROV = {
+  gemini: { name: 'Gemini (Google)', tz: 'America/Los_Angeles', keyUrl: 'https://aistudio.google.com/apikey', limitUrl: 'https://aistudio.google.com/rate-limit' },
+  groq: { name: 'Groq', base: 'https://api.groq.com/openai/v1', keyUrl: 'https://console.groq.com/keys', limitUrl: 'https://console.groq.com/settings/limits', ph: 'gsk_…',
+    models: ['openai/gpt-oss-120b', 'openai/gpt-oss-20b', 'qwen/qwen3.8-27b'], max: 3000, day: 100 },
+  mistral: { name: 'Mistral', base: 'https://api.mistral.ai/v1', keyUrl: 'https://console.mistral.ai/api-keys', limitUrl: 'https://admin.mistral.ai/plateforme/limits', ph: 'clé Mistral',
+    models: ['mistral-small-latest', 'mistral-medium-latest'], max: 4000 },
+  openrouter: { name: 'OpenRouter', tz: 'UTC', base: 'https://openrouter.ai/api/v1', keyUrl: 'https://openrouter.ai/settings/keys', limitUrl: 'https://openrouter.ai/activity', ph: 'sk-or-…',
+    models: ['openrouter/free'], max: 4000, day: 50 },
+};
+const WEB_GEMINI = 'gemini-2.5-flash-lite'; // seul modèle Gemini avec recherche Google au palier gratuit
+const keyOf = (v) => (v === 'gemini' ? S.settings.geminiKey : S.settings.keys[v]) || '';
+const hasAi = () => Object.keys(PROV).some((v) => keyOf(v));
+const hasWeb = () => !!(keyOf('gemini') || keyOf('groq'));
+const rid = (r) => `${r.v}|${r.m}${r.web ? '|web' : ''}`;
+function tzOffset(tz, t) {
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric' }).formatToParts(new Date(t)).map((x) => [x.type, +x.value]));
+  return { p, off: Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second) - Math.floor(t / 1000) * 1000 };
 }
+function nextMidnight(tz, now = Date.now()) {
+  const { p, off } = tzOffset(tz, now), wall = Date.UTC(p.year, p.month - 1, p.day + 1);
+  return wall - tzOffset(tz, wall - off).off;
+}
+function dayReset(v, now = Date.now()) {
+  if (v === 'mistral') { const d = new Date(now); return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1); }
+  return PROV[v].tz ? nextMidnight(PROV[v].tz, now) : now + 864e5;
+}
+function parseDur(t) {
+  let ms = 0, ok = false;
+  for (const m of String(t || '').matchAll(/(\d+(?:\.\d+)?)\s*(ms|h|m|s)/g)) { ok = true; ms += parseFloat(m[1]) * { ms: 1, s: 1e3, m: 6e4, h: 36e5 }[m[2]]; }
+  return ok ? ms : 0;
+}
+function whenTxt(t, now = Date.now()) {
+  const d = new Date(t), min = Math.max(1, Math.round((t - now) / 6e4));
+  const left = min < 60 ? `${min} min` : min < 2880 ? `${Math.floor(min / 60)} h ${String(min % 60).padStart(2, '0')}` : `${Math.round(min / 1440)} jours`;
+  const hm = d.toLocaleTimeString('fr-CA', { hour: '2-digit', minute: '2-digit' });
+  return `${sameDay(t) ? 'à ' + hm : d.toLocaleDateString('fr-CA', { day: 'numeric', month: 'long' }) + ' à ' + hm} (dans ${left})`;
+}
+function useOf(id) {
+  const u = S.ai.use[id];
+  return u && u.reset > Date.now() ? u : { n: 0, tok: 0, reset: 0 };
+}
+function countUse(r, tok) {
+  const u = { ...useOf(rid(r)) };
+  if (!u.reset) u.reset = dayReset(r.v);
+  u.n++; u.tok += tok || 0; S.ai.use[rid(r)] = u;
+}
+function isCool(id) { const c = S.ai.cool[id]; return !!c && c.until > Date.now(); }
 function modelChain() {
   const cur = S.settings.model, list = S.settings.models || [];
   const rank = (n) => (/lite/.test(n) ? 0 : 1);
-  const alt = list.filter((n) => n !== cur && /flash/.test(n) && !/(image|tts|live|audio|thinking|preview|exp|latest|robotics|computer|embedding)/.test(n))
+  const alt = list.filter((n) => n !== cur && /flash/.test(n) && !/(image|tts|live|audio|thinking|preview|exp|latest|robotics|computer|embedding|native)/.test(n))
     .sort((a, b) => rank(a) - rank(b) || ver(b) - ver(a));
-  return [cur, ...alt].slice(0, 3).filter(Boolean);
+  return [cur, ...alt].slice(0, 4).filter(Boolean);
 }
-async function geminiJson(system, user, tools) {
-  const chain = modelChain();
-  let lastErr;
-  for (let i = 0; i < chain.length; i++) {
-    const m = chain[i];
-    const more = S.settings.autoModel && i < chain.length - 1;
-    try {
-      let out;
-      if (tools) {
-        try { out = extractJson(await gemini(system, user, true, m, more ? 1 : 3)); }
-        catch (e) { if ((e.fatal && !e.modelIssue) || e.rate || e.modelIssue) throw e; log('Outils web indisponibles ou réponse illisible, nouvel essai sans…'); }
-      }
-      if (!out) out = extractJson(await gemini(system, user, false, m, more ? 1 : 3));
-      if (m !== S.settings.model) { S.settings.model = m; save(); log('Modèle utilisé désormais: ' + m); }
-      return out;
-    } catch (e) {
-      lastErr = e;
-      if ((e.rate || e.modelIssue) && more) { log(`${e.message} Je passe au modèle ${chain[i + 1]}…`); continue; }
-      throw e;
-    }
+function provModels(v) {
+  if (v === 'gemini') return modelChain();
+  const have = S.ai.list[v] || [], ok = PROV[v].models.filter((m) => !have.length || have.includes(m));
+  return ok.length ? ok : PROV[v].models;
+}
+function routes(web) {
+  const out = [];
+  for (const v of Object.keys(PROV)) {
+    if (!keyOf(v) || S.ai.bad[v]) continue;
+    if (!web) provModels(v).forEach((m) => out.push({ v, m }));
+    else if (v === 'gemini') out.push({ v, m: WEB_GEMINI, web });
+    else if (v === 'groq') provModels(v).filter((m) => /gpt-oss/.test(m)).forEach((m) => out.push({ v, m, web }));
   }
-  throw lastErr;
+  return S.settings.autoModel ? out : out.slice(0, 1);
 }
+// Une erreur de service met la route en pause jusqu'à « until ».
+function pauseErr(msg, until, why) { const e = new Error(msg); e.until = until; e.why = why; return e; }
+
+async function callAi(r, system, user) {
+  const P = PROV[r.v], key = keyOf(r.v), now = () => Date.now(), web = r.web;
+  LAST.sources = []; LAST.grounded = false; LAST.toolText = ''; LAST.route = rid(r);
+  let url, headers = { 'Content-Type': 'application/json' }, body;
+  if (r.v === 'gemini') {
+    url = `${GEMINI}/models/${encodeURIComponent(r.m)}:generateContent`; headers['x-goog-api-key'] = key;
+    body = { systemInstruction: { parts: [{ text: system }] }, contents: [{ role: 'user', parts: [{ text: user }] }], generationConfig: { temperature: 0.8, maxOutputTokens: 8192 } };
+    if (web) body.tools = web === 'site' ? [{ url_context: {} }, { google_search: {} }] : [{ google_search: {} }];
+  } else {
+    url = P.base + '/chat/completions'; headers.Authorization = 'Bearer ' + key;
+    body = { model: r.m, messages: [{ role: 'system', content: system }, { role: 'user', content: user }], temperature: 0.7, max_tokens: P.max };
+    if (/gpt-oss/.test(r.m)) body.reasoning_effort = 'low';
+    if (web) { body.tools = [{ type: 'browser_search' }]; body.tool_choice = 'required'; }
+  }
+  let res;
+  const ctl = new AbortController(), to = setTimeout(() => ctl.abort(), 90000);
+  try { res = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body), signal: ctl.signal }); }
+  catch (e) {
+    clearTimeout(to);
+    if (navigator.onLine === false) throw fatal('Pas de connexion internet.');
+    throw pauseErr(`${P.name} est injoignable.`, now() + 3e5, 'injoignable');
+  }
+  const txt = await res.text().catch(() => ''); clearTimeout(to);
+  let j = {}; try { j = JSON.parse(txt); } catch (e) { /* page d'erreur */ }
+  const hd = (k) => { try { return res.headers.get(k); } catch (e) { return null; } };
+  const lim = parseInt(hd('x-ratelimit-limit-requests'), 10), left = parseInt(hd('x-ratelimit-remaining-requests'), 10);
+  if (r.v === 'groq' && lim > 0) S.ai.lim[`${r.v}|${r.m}`] = { n: lim, left: left >= 0 ? left : null, at: now() };
+
+  const err = Array.isArray(j) ? j[0]?.error : j.error;
+  if (res.ok && !err) {
+    countUse(r, j.usageMetadata?.totalTokenCount || j.usage?.total_tokens || 0);
+    let out;
+    if (r.v === 'gemini') {
+      const c = (j.candidates || [])[0] || {};
+      LAST.sources = (c.groundingMetadata?.groundingChunks || []).map((x) => x.web).filter((w) => w && /^https?:/.test(w.uri || ''));
+      LAST.grounded = LAST.sources.length > 0;
+      out = (c.content?.parts || []).map((x) => x.text || '').join('');
+    } else {
+      const m = (j.choices || [])[0]?.message || {}, tools = m.executed_tools || [];
+      LAST.toolText = tools.length ? JSON.stringify(tools).replace(/\\+\//g, '/') : '';
+      LAST.sources = [...new Set(LAST.toolText.match(/https?:\/\/[^\s"'\\<>)\]]+/g) || [])].slice(0, 20).map((uri) => ({ uri }));
+      LAST.grounded = tools.length > 0;
+      out = String(m.content || '').replace(/<think>[\s\S]*?<\/think>/g, '').replace(/【[^】]*】/g, '');
+    }
+    if (!out) throw new Error('Réponse vide' + (j.promptFeedback?.blockReason ? ' (' + j.promptFeedback.blockReason + ')' : ''));
+    return out;
+  }
+  const code = res.ok ? parseInt(err.code, 10) || 500 : res.status, msg = String(err?.message || j.message || j.detail || 'code ' + code).slice(0, 300), raw = txt.slice(0, 6000);
+  const label = `${P.name} · ${r.m}${web ? ' (recherche web)' : ''}`;
+  if (code === 401 || (code === 403 && r.v !== 'openrouter') || (code === 400 && /API key/i.test(msg))) { S.ai.bad[r.v] = msg.slice(0, 160); throw pauseErr(`Clé ${P.name} refusée.`, 0, 'cle'); }
+  if (code === 402) throw pauseErr(`${label}: crédit épuisé.`, dayReset(r.v), 'jour');
+  if (code === 404) throw pauseErr(`${label}: modèle non offert.`, now() + 7 * 864e5, 'absent');
+  if (code === 413) throw pauseErr(`${label}: demande trop grosse pour le palier gratuit.`, now() + 6e4, 'minute');
+  if (code === 429) {
+    if (r.v === 'gemini') {
+      if (/limit:\s*0\b|"quotaValue":\s*"0"/.test(raw)) throw pauseErr(`${label}: pas offert gratuitement.`, now() + 7 * 864e5, 'absent');
+      const qv = /"quotaValue":\s*"(\d+)"/.exec(raw);
+      if (/PerDay|per day|daily/i.test(raw)) { if (qv) S.ai.lim[rid(r)] = { n: +qv[1], left: 0, at: now() }; throw pauseErr(`${label}: quota du jour atteint.`, dayReset(r.v), 'jour'); }
+      const m = /"retryDelay":\s*"([^"]+)"/.exec(raw);
+      if (m) throw pauseErr(`${label}: limite par minute atteinte.`, now() + Math.max(2000, parseDur(m[1])) + 1000, 'minute');
+    }
+    if (r.v === 'groq') {
+      const w = parseDur((/try again in ([\d.hms ]+)/i.exec(msg) || [])[1]) || parseFloat(hd('retry-after')) * 1000 || 0;
+      const daily = /per day|\bRPD\b|\bTPD\b/i.test(msg);
+      if (daily || w > 3e5) throw pauseErr(`${label}: quota du jour atteint.`, now() + (w || 36e5) + 1000, 'jour');
+      if (w) throw pauseErr(`${label}: limite par minute atteinte.`, now() + w + 1000, 'minute');
+    }
+    if (r.v === 'openrouter' && /per-day|per day/i.test(raw)) { S.ai.lim[rid(r)] = { n: S.ai.lim[rid(r)]?.n || P.day, left: 0, at: now() }; throw pauseErr(`${label}: quota du jour atteint.`, dayReset(r.v), 'jour'); }
+    if (r.v === 'mistral' && /month/i.test(raw)) throw pauseErr(`${label}: quota du mois atteint.`, dayReset(r.v), 'jour');
+    // Limite sans explication: pause de plus en plus longue.
+    const prev = S.ai.cool[rid(r)], step = prev && prev.why === 'minute' && now() - prev.until < 6e5 ? Math.min(4, (prev.step || 0) + 1) : 0;
+    const e = pauseErr(`${label}: limite atteinte.`, now() + [35, 90, 600, 3600, 10800][step] * 1000, 'minute'); e.step = step; throw e;
+  }
+  if (code >= 500) throw pauseErr(`${label}: service en panne.`, now() + 6e4, 'panne');
+  const e = new Error(`${label}: ${msg}`); e.status = code; throw e;
+}
+
+// Essaie chaque IA disponible dans l'ordre. web: false, 'recherche' ou 'site'.
+async function askAi(system, user, web = false) {
+  const skip = new Set(); let lastErr;
+  if (keyOf('gemini') && !S.settings.model && !S.ai.bad.gemini) { try { await loadModels(); } catch (e) { log('Gemini: ' + e.message); } }
+  for (let round = 0; round < 4; round++) {
+    const all = routes(web).filter((r) => !skip.has(rid(r)));
+    for (const r of all) {
+      if (RUN.stop) throw fatal('Arrêté.');
+      if (isCool(rid(r)) || S.ai.bad[r.v]) continue;
+      try {
+        const text = await callAi(r, system, user);
+        if (web === 'recherche' && !LAST.grounded) throw new Error(`${PROV[r.v].name} n'a pas fait de recherche web.`);
+        const out = extractJson(text);
+        delete S.ai.cool[rid(r)];
+        if (S.ai.last !== rid(r)) { S.ai.last = rid(r); log(`IA utilisée: ${PROV[r.v].name} · ${r.m}`); }
+        save(); return out;
+      } catch (e) {
+        if (e.fatal) throw e;
+        lastErr = e; log(e.message);
+        if (e.why === 'cle') continue;
+        if (e.until) {
+          S.ai.cool[rid(r)] = { until: e.until, why: e.why, step: e.step || 0 };
+          // Service injoignable: inutile d'essayer ses autres modèles.
+          if (e.why === 'injoignable') routes(web).filter((x) => x.v === r.v).forEach((x) => { S.ai.cool[rid(x)] = { until: e.until, why: e.why }; });
+        } else skip.add(rid(r));
+        save();
+      }
+    }
+    const next = Math.min(...routes(web).filter((r) => !skip.has(rid(r)) && isCool(rid(r))).map((r) => S.ai.cool[rid(r)].until));
+    const wait = next - Date.now();
+    if (!(wait <= 95000) || round === 3) break;
+    log(`Toutes les IA sont en pause, je reprends dans ${Math.max(1, Math.ceil(wait / 1000))} s…`);
+    await sleep(Math.max(500, wait + 500));
+  }
+  const rs = routes(web);
+  if (!rs.length) throw fatal(hasAi() ? (web ? 'Aucune IA disponible pour la recherche web: vérifie tes clés Gemini et Groq.' : 'Clé d\'IA refusée: vérifie-la dans Réglages.') : 'Ajoute une clé d\'IA gratuite dans Réglages.');
+  const cooling = rs.filter((r) => isCool(rid(r)));
+  if (cooling.length) {
+    const next = Math.min(...cooling.map((r) => S.ai.cool[rid(r)].until));
+    const e = new Error(`${web ? 'Recherche web: toutes' : 'Toutes'} les IA gratuites ont atteint leur limite. Prochaine disponible ${whenTxt(next)}.`);
+    e.rate = true; e.quota = true; throw e;
+  }
+  throw lastErr || new Error('Aucune IA disponible.');
+}
+async function aiJson(system, user, web) {
+  if (web && hasWeb()) {
+    try { return await askAi(system, user, 'site'); }
+    catch (e) { if (e.fatal && RUN.stop) throw e; log('Consultation du web impossible, je continue sans.'); }
+  }
+  return askAi(system, user);
+}
+
 function cleanResult(r) {
   let score = parseInt(r.score, 10); if (!(score >= 0)) score = 0; score = Math.min(100, score);
   const m = r.courriel || {};
@@ -572,28 +697,6 @@ function cleanResult(r) {
     },
   };
 }
-// Recherche web obligatoire: on n'accepte jamais une réponse « de mémoire », elle inventerait des liens.
-async function geminiWeb(system, user) {
-  const first = S.settings.webModel;
-  const chain = [...new Set([...(first ? [first] : []), ...modelChain()])].slice(0, 4);
-  let lastErr;
-  for (const m of chain) {
-    if (RUN.stop) throw fatal('Arrêté.');
-    try {
-      const text = await gemini(system, user, ['google_search'], m, 1);
-      if (!LAST.grounded) throw new Error("l'IA n'a pas fait de recherche web");
-      const out = extractJson(text);
-      S.settings.webModel = m;
-      return out;
-    } catch (e) {
-      if (e.fatal && !e.modelIssue) throw e;
-      lastErr = e; log(`Recherche web avec ${m}: ${e.message}`);
-    }
-  }
-  const er = new Error('Recherche web IA indisponible: ' + (lastErr ? lastErr.message : 'aucun modèle'));
-  er.web = true; er.quota = !!(lastErr && (lastErr.rate || lastErr.modelIssue)); throw er;
-}
-
 // Lit la page d'accueil du commerce (service gratuit r.jina.ai) et en extrait les vrais liens.
 async function readSite(url) {
   let best = '';
@@ -641,7 +744,7 @@ async function siteContacts(p) {
 
 async function deepContacts(p, useAi = true) {
   await siteContacts(p);
-  if ((p.facebook && p.instagram) || !useAi || !S.settings.geminiKey || RUN.stop) { save(); return; }
+  if ((p.facebook && p.instagram) || !useAi || !hasWeb() || RUN.stop) { save(); return; }
   const city = cityOf(p);
   const sys = `Tu trouves les pages publiques OFFICIELLES d'un commerce. Utilise la recherche Google plusieurs fois, par exemple:
 - "${p.name}" ${city} instagram
@@ -652,12 +755,14 @@ Essaie aussi le nom sans accents, sans espaces ou abrégé, et le nom avec le ty
 RÈGLES: donne seulement une adresse vue dans les résultats de recherche. N'invente et ne devine JAMAIS une adresse. Attention aux homonymes d'autres villes. Pas de profil personnel: seulement la page du commerce.
 confiance "haute" = le nom ET la ville ou l'adresse concordent. "moyenne" = le nom concorde mais la ville n'est pas confirmée. Sinon null.
 Réponds uniquement avec ce JSON: {"facebook":{"url":"","confiance":"haute|moyenne"}|null,"instagram":{"url":"","confiance":"haute|moyenne"}|null,"site_web":""|null,"courriel":""|null,"telephone":""|null,"note":"une phrase"}`;
-  const r = await geminiWeb(sys, JSON.stringify({ nom: p.name, type: p.category, adresse: p.address, ville: city, telephone: p.phone, site_web: p.website, facebook_connu: p.facebook || null, instagram_connu: p.instagram || null }));
+  const r = await askAi(sys, JSON.stringify({ nom: p.name, type: p.category, adresse: p.address, ville: city, telephone: p.phone, site_web: p.website, facebook_connu: p.facebook || null, instagram_connu: p.instagram || null }), 'recherche');
+  const LAST_TOOL = LAST.toolText;
   for (const [k, clean] of [['facebook', fbUrl], ['instagram', igUrl]]) {
     const o = r[k], raw = o && typeof o.url === 'string' ? o.url : '';
     const u = /facebook\.com|fb\.com|instagram\.com/i.test(raw) ? clean(raw) : '';
     if (!u || p[k]) continue;
-    if (/haute/i.test(o.confiance || '') && looksLike(p.name, u)) setSocial(p, k, u, 'ia'); else addCand(p, k, u);
+    const seen = !LAST_TOOL || plain(LAST_TOOL).includes(plain(u.replace(/^https?:\/\/[^/]+\//, '').replace(/\/$/, '')));
+    if (/haute/i.test(o.confiance || '') && seen && looksLike(p.name, u)) setSocial(p, k, u, 'ia'); else addCand(p, k, u);
   }
   const mail = String(r.courriel || '').trim();
   if (!p.email && /^[^\s@]+@[^\s@]+\.[a-z]{2,}$/i.test(mail)) { p.email = mail; p.emailGuess = true; }
@@ -673,7 +778,7 @@ Réponds uniquement avec ce JSON: {"facebook":{"url":"","confiance":"haute|moyen
 const needSocial = (p) => p.status === 'nouveau' && !p.deepDone && (!p.facebook || !p.instagram);
 async function deepBatch(n) {
   const todo = S.prospects.filter(needSocial).sort((a, b) => b.score - a.score).slice(0, n);
-  RUN.total = todo.length; let found = 0, ai = !!S.settings.geminiKey;
+  RUN.total = todo.length; let found = 0, ai = hasWeb();
   if (!todo.length) { log('Tous les prospects ont déjà été vérifiés.'); return 0; }
   for (const p of todo) {
     if (RUN.stop) break;
@@ -750,7 +855,7 @@ Garde seulement: les commerces ouverts depuis moins de ${months} mois, ou dont l
 N'invente rien: chaque commerce doit venir d'un résultat de recherche. Aucun nom de personne privée. Liste vide si tu ne trouves rien.
 Réponds uniquement avec ce JSON (maximum ${n}): {"entreprises":[{"nom":"","type":"","adresse":"","statut":"ouvre_bientot|recent","date_ouverture":"","preuve":"ce que dit la source, en une phrase courte dans tes mots","source_url":"","site_web":null,"facebook":null,"instagram":null}]}`;
   log('Recherche web des nouvelles entreprises…');
-  const r = await geminiWeb(sys, 'Villes: ' + cfg.areas.join(', ') + '. Déjà connus, à ne pas répéter: ' + (S.prospects.filter((p) => p.newKind).slice(-40).map((p) => p.name).join(', ') || 'aucun'));
+  const r = await askAi(sys, 'Villes: ' + cfg.areas.join(', ') + '. Déjà connus, à ne pas répéter: ' + (S.prospects.filter((p) => p.newKind).slice(-40).map((p) => p.name).join(', ') || 'aucun'), 'recherche');
   const src = LAST.sources; let found = 0;
   for (const e of Array.isArray(r.entreprises) ? r.entreprises.slice(0, n) : []) {
     const name = String(e?.nom || '').trim(), key = normName(name);
@@ -775,8 +880,8 @@ Réponds uniquement avec ce JSON (maximum ${n}): {"entreprises":[{"nom":"","type
 async function findNew() {
   let found = 0, errs = 0;
   try { found += await newFromOsm(); } catch (e) { errs++; log('Carte indisponible: ' + e.message.slice(0, 160)); }
-  if (S.settings.geminiKey && !RUN.stop) { try { found += await newFromWeb(); } catch (e) { errs++; log(e.message); } }
-  else if (!S.settings.geminiKey) log('Ajoute ta clé Gemini pour chercher aussi dans les nouvelles locales.');
+  if (hasWeb() && !RUN.stop) { try { found += await newFromWeb(); } catch (e) { errs++; log(e.message); } }
+  else if (!hasWeb()) log('Ajoute une clé Gemini ou Groq pour chercher aussi dans les nouvelles locales.');
   if (errs && !found) throw new Error('Recherche incomplète: voir le journal ci-dessus.');
   curFilter = 'new'; curSort = 'recent';
   toast(found ? `${found} nouveauté(s) trouvée(s)` : 'Rien de nouveau pour cette fois', 4000);
@@ -785,7 +890,7 @@ async function findNew() {
 
 async function analyzeProspect(p) {
   const web = !!S.settings.useTools;
-  const r = cleanResult(await geminiJson(buildSystem(S.settings, web, agentOf(p)), buildUser(p), web));
+  const r = cleanResult(await aiJson(buildSystem(S.settings, web, agentOf(p)), buildUser(p), web));
   Object.assign(p, { score: r.score, analysis: r.analysis, ai: true, analyzedAt: new Date().toISOString() });
   const usable = r.drafts.email_body && r.drafts.dm;
   if (usable && !p.drafts?.edited) p.drafts = { ...r.drafts, source: 'ia', at: new Date().toISOString() };
@@ -796,7 +901,7 @@ async function analyzeProspect(p) {
 /* Écrit (ou réécrit) les messages d'approche d'un prospect avec l'IA.
    opts: { tone, instruction, web, kinds: 'tous'|'courriel'|'dm'|'appel' } */
 async function writeMessages(p, opts = {}) {
-  const raw = await geminiJson(buildMsgSystem(S.settings, opts, agentOf(p)), buildUser(p), !!opts.web);
+  const raw = await aiJson(buildMsgSystem(S.settings, opts, agentOf(p)), buildUser(p), !!opts.web);
   const m = raw.courriel || {};
   const kinds = opts.kinds || 'tous';
   const d = { ...(p.drafts || localDrafts(p)) };
@@ -840,7 +945,7 @@ document.addEventListener('visibilitychange', () => { if (RUN.active && document
 
 async function runBatch(n) {
   if (RUN.active) return;
-  if (!S.settings.geminiKey || !S.settings.model) { toast('Ajoute ta clé Gemini dans Réglages'); location.hash = '#reglages'; return; }
+  if (!hasAi()) { toast('Ajoute une clé d\'IA gratuite dans Réglages'); location.hash = '#reglages'; return; }
   RUN.active = true; RUN.stop = false; RUN.log = []; RUN.total = 0; RUN.done = 0; RUN.label = 'Recherche de clients'; paintRun(); paintStatus(); keepAwake(true);
   let found = 0, done = 0;
   try {
@@ -848,7 +953,7 @@ async function runBatch(n) {
     found = await discover(n);
     const todo = S.prospects.filter((p) => !p.ai && p.attempts < 3).sort((a, b) => b.score - a.score).slice(0, n);
     RUN.total = todo.length;
-    let deepAi = S.settings.autoDeep;
+    let deepAi = S.settings.autoDeep && hasWeb();
     log(`${found} nouveau(x) trouvé(s). Personnalisation IA de ${todo.length} prospect(s)…`);
     for (const p of todo) {
       if (RUN.stop) break;
@@ -910,7 +1015,8 @@ function viewToday() {
   const hr = new Date().getHours();
   const hello = hr < 5 ? 'Bonne nuit 🌙' : hr < 12 ? 'Bonjour ☀️' : hr < 18 ? 'Bon après-midi 👋' : 'Bonsoir 🌆';
   const steps = [
-    [!!s.geminiKey, 'Ajouter ta clé Gemini gratuite', '#reglages'],
+    [hasAi(), 'Ajouter ta clé Gemini gratuite', '#reglages'],
+    [Object.keys(PROV).filter(keyOf).length > 1, 'Ajouter une IA de secours gratuite (Groq)', '#ia'],
     [!!activeAgent().phone, 'Ajouter ton numéro de téléphone dans ton profil de prospecteur', '#agents'],
     [!!S.lastRun, 'Lancer ta première recherche', null],
   ];
@@ -933,6 +1039,7 @@ function viewToday() {
     <div class="mut" style="margin-top:4px">Ses coordonnées et sa signature sont utilisées dans les messages.</div>
     <div class="btns"><button class="primary block" data-act="run" ${RUN.active ? 'disabled' : ''}>${ic('zap')} Lancer la recherche</button></div>
     <div class="mut" style="margin-top:8px">Garde l'écran allumé pendant la recherche. Les messages sont prêts tout de suite; l'IA les personnalise ensuite.${c.attente ? ` ${c.attente} prospect(s) en attente de personnalisation IA.` : ''}</div></div>
+  ${aiMini()}
   <div class="card"><h2>🆕 Nouvelles entreprises</h2><div class="mut">Commerces ouverts depuis peu ou qui ouvrent bientôt: sur la carte et dans les nouvelles locales.</div>
     <div class="btns"><button class="primary" data-act="findnew" ${RUN.active ? 'disabled' : ''}>${ic('search')} Chercher les nouveautés</button>${c.new ? `<button data-act="shownew">Voir (${c.new})</button>` : ''}</div></div>
   <div class="card"><h2>Pages Facebook et Instagram</h2><div class="mut">${S.prospects.filter(needSocial).length} prospect(s) à vérifier. Je lis leur site web, puis l'IA cherche sur Google.</div>
@@ -980,7 +1087,7 @@ function viewDetail(n) {
   const a = p.analysis || {}, d = p.drafts || localDrafts(p);
   const msgr = messengerUrl(p.facebook);
   const q = (cond, inner) => (cond ? inner : '');
-  const hasKey = !!S.settings.geminiKey;
+  const hasKey = hasAi();
   const qa = (icon, label, attrs, on) => `<${attrs.startsWith('href') ? 'a' : 'button'} class="btn qa ${on ? '' : 'off'}" ${attrs}>${ic(icon)}<span>${label}</span></${attrs.startsWith('href') ? 'a' : 'button'}>`;
   return `<div class="view"><button class="back ghost sm" data-act="back" style="border:0;padding:4px 6px;min-height:32px">${ic('back', 's')} Retour</button>
   <div class="card hero"><div class="row">${avatar(p, true)}<div class="grow"><h1 style="font-size:22px">${h(p.name)}</h1>
@@ -1064,6 +1171,75 @@ function viewAgents() {
     ${S.agents.length > 1 ? `<button class="ghost danger" data-act="delagent" data-id="${x.id}">Supprimer</button>` : ''}</div></div></details>`).join('')}
   <div class="btns"><button class="primary block" data-act="addagent">${ic('plus')} Ajouter un prospecteur</button></div></div>`;
 }
+// ---------- écran « IA et quotas » ----------
+function provState(v) {
+  if (!keyOf(v)) return { c: 'off', t: 'Pas de clé' };
+  if (S.ai.bad[v]) return { c: 'ko', t: 'Clé refusée' };
+  if (!provModels(v).length) return { c: 'off', t: 'À tester' };
+  const ids = provModels(v).map((m) => rid({ v, m })), free = ids.filter((id) => !isCool(id));
+  if (free.length) return { c: 'ok', t: 'Disponible' };
+  const c = ids.map((id) => S.ai.cool[id]).sort((a, b) => a.until - b.until)[0];
+  return { c: 'ko', t: { jour: 'Quota atteint', minute: 'En pause', injoignable: 'Injoignable', panne: 'En panne', absent: 'Non offert' }[c.why] || 'En pause', until: c.until };
+}
+function aiMini() {
+  const vs = Object.keys(PROV).filter(keyOf); if (!vs.length) return '';
+  const st = vs.map((v) => [v, provState(v)]), ok = st.filter((x) => x[1].c === 'ok').length, next = Math.min(...st.map((x) => x[1].until || Infinity));
+  return `<a class="pc" href="#ia"><div class="card"><div class="row sb"><h2>IA et quotas</h2><span class="tag ${ok ? 'okk' : 'kok'}">${ok} sur ${vs.length} disponible${ok > 1 ? 's' : ''}</span></div>
+    <div class="mut">${st.map(([v, x]) => `${x.c === 'ok' ? '🟢' : '🔴'} ${PROV[v].name}`).join(' · ')}${!ok && next < Infinity ? `<br>Prochaine disponible ${whenTxt(next)}` : ''}</div></div></a>`;
+}
+function useRow(r) {
+  const id = rid(r), u = useOf(id), l = S.ai.lim[id], c = isCool(id) ? S.ai.cool[id] : null;
+  const known = l?.n || (r.web ? (r.v === 'gemini' ? 500 : 0) : PROV[r.v].day) || 0;
+  const fresh = l && l.left != null && (l.reset || l.at + 36e5) > Date.now();
+  const used = c && c.why === 'jour' && known ? known : fresh ? Math.max(u.n, l.n - l.left) : u.n;
+  const pct = c && c.why === 'jour' ? 100 : known ? Math.min(100, Math.round(used / known * 100)) : 0;
+  const name = r.web ? 'Recherche web · ' + r.m.replace(/^.*\//, '') : r.m.replace(/^.*\//, '');
+  return `<div class="urow"><div class="row sb"><b>${h(name)}</b><span class="mut">${used}${known ? ' / ' + known : ''} demande${used > 1 ? 's' : ''}</span></div>
+    ${known || pct ? `<div class="bar ${pct >= 100 ? 'full' : ''}"><i style="width:${pct}%"></i></div>` : ''}
+    <div class="mut">${c ? ({ jour: '🔴 Quota atteint. Revient ', minute: '🟠 Pause courte. Revient ', absent: '⚪ Non offert avec ta clé. Nouvel essai ', injoignable: '🔴 Injoignable. Nouvel essai ', panne: '🟠 En panne. Nouvel essai ' }[c.why] || 'Revient ') + whenTxt(c.until) : '🟢 Disponible'}${u.tok ? ` · ${u.tok.toLocaleString('fr-CA')} jetons` : ''}</div></div>`;
+}
+function viewAi() {
+  const reset = {
+    gemini: () => `Remise à zéro chaque jour à minuit, heure de Californie. Prochaine: ${whenTxt(dayReset('gemini'))}.`,
+    groq: () => 'Le quota se libère peu à peu sur 24 heures. Groq donne l\'heure exacte quand la limite est atteinte.',
+    mistral: () => `Quota par mois. Limites exactes dans ton compte Mistral. Compteur remis à zéro ${whenTxt(dayReset('mistral'))}.`,
+    openrouter: () => `Remise à zéro chaque jour. Prochaine: ${whenTxt(dayReset('openrouter'))}.`,
+  };
+  const why = {
+    gemini: 'IA principale. Fait aussi la recherche web.', groq: 'Meilleur choix de secours: rapide, et peut aussi chercher sur le web.',
+    mistral: 'Bon en français. Son plan gratuit peut utiliser tes demandes pour entraîner ses modèles.', openrouter: 'Dernier recours: choisit un modèle gratuit au hasard, la qualité varie.',
+  };
+  return `<div class="view"><button class="back ghost sm" data-act="back" style="border:0;padding:4px 6px;min-height:32px">${ic('back', 's')} Retour</button>
+  <h1>IA et quotas</h1><p class="mut">Quand une IA atteint sa limite, l'app passe toute seule à la suivante, dans cet ordre. Elle y revient dès que le quota est remis à zéro.</p>
+  ${S.settings.autoModel ? '' : '<div class="warnbox">Le changement automatique est désactivé. <a href="#reglages">Le réactiver</a></div>'}
+  ${Object.keys(PROV).map((v, i) => {
+    const P = PROV[v], st = provState(v), k = keyOf(v);
+    return `<div class="card"><div class="row sb"><h2>${i + 1}. ${P.name}</h2><span class="tag ${{ ok: 'okk', ko: 'kok', off: 'tpl' }[st.c]}">${st.t}</span></div><div class="mut">${why[v]}</div>
+    ${k && !S.ai.bad[v] ? [...provModels(v).map((m) => ({ v, m })), ...(S.settings.autoModel ? routes('recherche').filter((r) => r.v === v) : [])].map(useRow).join('') + `<div class="mut" style="margin-top:10px">${reset[v]()} <a href="${P.limitUrl}" target="_blank" rel="noopener">Voir mon compte</a></div>` : ''}
+    ${S.ai.bad[v] ? `<div class="warnbox">Clé refusée: ${h(S.ai.bad[v])}</div>` : ''}
+    <label for="k_${v}">Clé ${P.name}</label><input id="k_${v}" type="password" value="${h(k)}" placeholder="${P.ph || 'AIza…'}" autocomplete="off">
+    <div class="btns"><button class="${k ? '' : 'primary'}" data-act="testprov" data-v="${v}">${ic('check', 's')} ${k ? 'Tester' : 'Enregistrer et tester'}</button><a class="btn" href="${P.keyUrl}" target="_blank" rel="noopener">Obtenir une clé gratuite</a></div></div>`;
+  }).join('')}
+  <div class="card"><div class="mut">Les demandes sont comptées sur ce téléphone seulement. Si tu utilises la même clé ailleurs, le vrai total est plus élevé. Les limites affichées sont celles publiées ou apprises par l'app: les services peuvent les changer. Sans carte de crédit dans ces comptes, tu ne peux rien payer.</div>
+    <div class="btns"><button data-act="clearcool">Réessayer toutes les IA maintenant</button></div></div></div>`;
+}
+async function testProv(v) {
+  if (v === 'gemini') { const l = await loadModels(); return `${l.length} modèles`; }
+  const P = PROV[v]; let r;
+  try { r = await fetch(P.base + (v === 'openrouter' ? '/key' : '/models'), { headers: { Authorization: 'Bearer ' + keyOf(v) } }); }
+  catch (e) { throw new Error(`${P.name} est injoignable depuis ce téléphone.`); }
+  if (r.status === 401 || r.status === 403) { S.ai.bad[v] = 'vérifie que tu as copié la clé au complet'; throw new Error(`Clé ${P.name} refusée.`); }
+  if (!r.ok) throw new Error(`${P.name}: code ${r.status}`);
+  const j = await r.json();
+  if (v === 'openrouter') {
+    const q = j.data?.free_model_daily_requests;
+    if (q && q.limit > 0) S.ai.lim['openrouter|openrouter/free'] = { n: q.limit, left: q.remaining, at: Date.now(), reset: dayReset(v) };
+    return q ? `${q.remaining} demandes restantes aujourd'hui` : 'clé valide';
+  }
+  S.ai.list[v] = (j.data || []).map((m) => m.id).filter(Boolean);
+  return `${S.ai.list[v].length} modèles`;
+}
+
 function viewSettings() {
   const s = S.settings, p = s.profile;
   const ck = (id, v, label) => `<label class="ck"><input type="checkbox" id="${id}" ${v ? 'checked' : ''}><span>${label}</span></label>`;
@@ -1074,7 +1250,8 @@ function viewSettings() {
     <input id="s_key" type="password" value="${h(s.geminiKey)}" placeholder="AIza…" autocomplete="off">
     <div class="btns"><button data-act="testkey">${ic('check', 's')} Tester la clé et charger les modèles</button></div>
     <label for="s_model">Modèle</label><select id="s_model">${(s.models.length ? s.models : [s.model]).filter(Boolean).map((m) => `<option ${m === s.model ? 'selected' : ''}>${h(m)}</option>`).join('') || '<option value="">(teste la clé d\'abord)</option>'}</select>
-    ${ck('s_auto', s.autoModel, 'Changer automatiquement de modèle si la limite gratuite est atteinte (recommandé)')}`, !s.geminiKey)}
+    ${ck('s_auto', s.autoModel, 'Passer automatiquement à une autre IA gratuite si la limite est atteinte (recommandé)')}
+    <div class="btns"><a class="btn" href="#ia">IA de secours et quotas</a></div>`, !s.geminiKey)}
   ${sec(2, 'Ton entreprise', `<label>Nom</label><input id="p_business_name" value="${h(p.business_name)}">
     <label>Site web</label><input id="p_website" value="${h(p.website)}">
     <label>Ta phrase de présentation (utilisée dans les messages)</label><textarea id="p_pitch" style="min-height:70px">${h(p.pitch)}</textarea>
@@ -1128,7 +1305,7 @@ function paintRun() {
 function render() {
   const hash = location.hash.replace('#', '') || 'todo';
   const tabs = [['todo', 'home', "Aujourd'hui"], ['tous', 'users', 'Prospects'], ['ajouter', 'plus', ''], ['reglages', 'sliders', 'Réglages']];
-  const act = hash.startsWith('p-') ? 'tous' : hash === 'agents' ? 'reglages' : hash;
+  const act = hash.startsWith('p-') ? 'tous' : hash === 'agents' || hash === 'ia' ? 'reglages' : hash;
   $('tabs').innerHTML = tabs.map(([k, i, l]) => (k === 'ajouter'
     ? `<a class="fab ${act === k ? 'on' : ''}" href="#ajouter" aria-label="Ajouter">${ic(i)}</a>`
     : `<a class="${act === k ? 'on' : ''}" href="#${k}">${ic(i)}<span>${l}</span></a>`)).join('');
@@ -1137,6 +1314,7 @@ function render() {
   else if (hash === 'ajouter') html = viewAdd();
   else if (hash === 'reglages') html = viewSettings();
   else if (hash === 'agents') html = viewAgents();
+  else if (hash === 'ia') html = viewAi();
   else if (hash === 'tous') html = viewList();
   else html = viewToday();
   $('app').innerHTML = html;
@@ -1175,7 +1353,7 @@ document.addEventListener('change', async (e) => {
   try {
     const data = JSON.parse(await e.target.files[0].text());
     if (!Array.isArray(data.prospects)) throw new Error('fichier invalide');
-    if (e.target.id === 'imp') { S = normalize(data); migrate(); save(); toast('Sauvegarde restaurée ✓'); }
+    if (e.target.id === 'imp') { const old = S; S = normalize(data); S.ai = old.ai; if (!S.settings.geminiKey) S.settings.geminiKey = old.settings.geminiKey; for (const k of Object.keys(old.settings.keys)) S.settings.keys[k] = S.settings.keys[k] || old.settings.keys[k]; migrate(); save(); toast('Sauvegarde restaurée ✓'); }
     else { const r = mergeData(data); migrate(); save(); toast(`Fusion: ${r.added} nouveau(x), ${r.upd} mis à jour`, 5000); }
     render();
   } catch (err) { toast('Import impossible: ' + err.message); }
@@ -1245,14 +1423,26 @@ document.addEventListener('click', async (e) => {
       S.prospects.push(np); S.seen[np.osm] = 1; save(); location.hash = '#p-' + np.n; toast('Prospect ajouté ✓');
       break;
     }
+    case 'testprov': {
+      const v = b.dataset.v, k = val('k_' + v).trim();
+      if (k !== keyOf(v)) for (const o of ['cool', 'use', 'lim']) for (const id of Object.keys(S.ai[o])) if (id.startsWith(v + '|')) delete S.ai[o][id];
+      if (v === 'gemini') S.settings.geminiKey = k; else S.settings.keys[v] = k;
+      delete S.ai.bad[v]; save();
+      if (!k) { toast('Clé retirée'); render(); break; }
+      b.disabled = true; b.textContent = 'Test en cours…';
+      try { toast(`${PROV[v].name}: clé valide ✓ (${await testProv(v)})`, 4000); } catch (err) { toast(err.message, 5000); }
+      save(); render(); break;
+    }
+    case 'clearcool': S.ai.cool = {}; save(); render(); toast('Toutes les IA seront réessayées'); break;
     case 'testkey': {
-      S.settings.geminiKey = val('s_key').trim(); save();
+      S.settings.geminiKey = val('s_key').trim(); delete S.ai.bad.gemini; save();
       b.disabled = true; b.textContent = 'Test en cours…';
       try { const l = await loadModels(); toast(`Clé valide ✓ (${l.length} modèles)`); } catch (err) { toast(err.message, 4000); }
       render(); break;
     }
     case 'savesettings': {
       const s = S.settings;
+      if (val('s_key').trim() !== s.geminiKey) delete S.ai.bad.gemini;
       s.geminiKey = val('s_key').trim(); s.model = val('s_model') || s.model; s.autoModel = $('s_auto').checked; s.useTools = $('s_tools').checked;
       s.vouvoiement = $('s_vous').checked; s.tone = val('s_tone');
       s.dailyGoal = Math.max(1, Math.min(100, parseInt(val('s_goal'), 10) || 5));
@@ -1264,7 +1454,7 @@ document.addEventListener('click', async (e) => {
       save(); toast('Réglages enregistrés ✓'); break;
     }
     case 'export': {
-      const blob = new Blob([JSON.stringify(S, null, 1)], { type: 'application/json' });
+      const blob = new Blob([JSON.stringify({ ...S, ai: undefined, settings: { ...S.settings, geminiKey: '', keys: {} } }, null, 1)], { type: 'application/json' });
       const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'prospection-' + new Date().toISOString().slice(0, 10) + '.json'; a.click();
       break;
     }
@@ -1306,7 +1496,7 @@ document.addEventListener('click', async (e) => {
       RUN.log = []; toast('Recherches remises à zéro ✓'); location.hash = '#todo'; render(); break;
     }
     case 'resetall': {
-      if (!confirm('Tout effacer: prospects, réglages et clé Gemini?')) break;
+      if (!confirm('Tout effacer: prospects, réglages et clés d\'IA?')) break;
       if (!confirm('Dernière confirmation: cette action est définitive.')) break;
       S = defaults(); migrate(); RUN.log = []; save(); toast('Tout a été effacé'); location.hash = '#todo'; render(); break;
     }
@@ -1314,5 +1504,5 @@ document.addEventListener('click', async (e) => {
   }
 });
 
-if (typeof window !== 'undefined') window.PN = { igHandle, igUrl, fbUrl, igDmUrl, looksLike, linksFrom, classifyNew, newOsmQuery, newFromOsm, newFromWeb, findNew, deepContacts, deepBatch, get S() { return S; }, mergeData, swapAgent, buildSig, agentLabel, activeAgent, agentOf, migrate, runBatch, busy, extractJson, overpassQuery, fromOsm, cleanResult, pickDefault, messengerUrl, localDrafts, heuristicScore, hookFor, writeMessages, analyzeProspect, modelChain, newProspect, RUN, render };
+if (typeof window !== 'undefined') window.PN = { askAi, routes, useOf, rid, nextMidnight, parseDur, whenTxt, testProv, provState, igHandle, igUrl, fbUrl, igDmUrl, looksLike, linksFrom, classifyNew, newOsmQuery, newFromOsm, newFromWeb, findNew, deepContacts, deepBatch, get S() { return S; }, mergeData, swapAgent, buildSig, agentLabel, activeAgent, agentOf, migrate, runBatch, busy, extractJson, overpassQuery, fromOsm, cleanResult, pickDefault, messengerUrl, localDrafts, heuristicScore, hookFor, writeMessages, analyzeProspect, modelChain, newProspect, RUN, render };
 render();

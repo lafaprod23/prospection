@@ -172,3 +172,6 @@ details.set>.in{padding:0 16px 16px}
 .foot{text-align:center;font-size:11px;opacity:.6;padding:14px 0 6px}
 .tag.new{display:inline-block;margin:3px 0;background:#16a34a22;color:#16a34a}
 .cand{display:flex;align-items:center;gap:8px;margin-top:8px;font-size:14px}.cand a{overflow-wrap:anywhere;min-width:0}
+.tag.okk{background:#16a34a22;color:#16a34a}.tag.kok{background:#dc262622;color:#dc2626}
+.urow{border-top:1px solid var(--line);padding:10px 0;margin-top:10px}.urow+.urow{margin-top:0}.urow b{overflow-wrap:anywhere;font-size:14.5px}
+.bar.full>i{background:#dc2626}
