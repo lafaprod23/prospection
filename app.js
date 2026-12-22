@@ -2,6 +2,7 @@
 /* Prospection de nuit — version mobile gratuite.
    Commerces: OpenStreetMap (Overpass). IA: Gemini (palier gratuit). Données: sur ton téléphone. */
 
+const APP_VERSION = '3.0.0', APP_DATE = '2026-12-22';
 const KEY = 'pn_data_v1';
 const OVERPASS = [
   'https://overpass-api.de/api/interpreter', 'https://lz4.overpass-api.de/api/interpreter', 'https://z.overpass-api.de/api/interpreter',
@@ -46,7 +47,7 @@ function defaults() {
   return {
     settings: {
       geminiKey: '', model: '', models: [], useTools: false, autoModel: true, perRun: 10, delaySec: 12, dailyGoal: 5,
-      includeNoContact: false, tone: 'chaleureux',
+      includeNoContact: false, newDays: 180, autoDeep: true, webModel: '', tone: 'chaleureux',
       areas: ['Drummondville'], groups: Object.keys(GROUPS), exclude: EXCLUDE, vouvoiement: true,
       profile: {
         business_name: 'Studio RDP', website: 'https://www.lamaisonrdp.com',
@@ -85,8 +86,38 @@ const RUN = { active: false, stop: false, log: [], total: 0, done: 0, label: '' 
 function log(m) { RUN.log.push(new Date().toLocaleTimeString('fr-CA') + ' ' + m); if (RUN.log.length > 80) RUN.log.shift(); paintRun(); }
 async function sleep(ms) { const end = Date.now() + ms; while (Date.now() < end && !RUN.stop) await new Promise((r) => setTimeout(r, 250)); }
 function fatal(msg, modelIssue) { const e = new Error(msg); e.fatal = true; e.modelIssue = !!modelIssue; return e; }
-function fbUrl(v) { v = String(v || '').trim(); if (!v) return ''; return v.startsWith('http') ? v : 'https://www.facebook.com/' + v.replace(/^@/, ''); }
-function igUrl(v) { v = String(v || '').trim(); if (!v) return ''; return v.startsWith('http') ? v : 'https://www.instagram.com/' + v.replace(/^@/, ''); }
+const FB_BAD = ['sharer', 'sharer.php', 'share', 'share.php', 'dialog', 'tr', 'plugins', 'login', 'login.php', 'groups', 'events', 'watch', 'hashtag', 'search', 'policies', 'policy.php', 'privacy', 'help', 'photo', 'photo.php', 'photos', 'reel', 'story.php', 'marketplace', 'home.php', 'l.php', 'business', 'legal', 'permalink.php', 'wix', 'wordpress', 'squarespace', 'shopify'];
+const IG_BAD = ['p', 'reel', 'reels', 'explore', 'stories', 'accounts', 'tv', 'direct', 'about', 'legal', 'privacy', 'developer', 'web', 'share', 'popular', 'wix', 'wordpressdotcom', 'squarespace', 'shopify'];
+function igHandle(v) {
+  v = String(v || '').trim();
+  const m = /(?:instagram\.com|ig\.me\/m)\/([^/?#\s]+)/i.exec(v);
+  if (!m && /[/:]/.test(v)) return '';
+  const x = (m ? m[1] : v).replace(/^@/, '');
+  return /^[a-z0-9._]{1,30}$/i.test(x) && !IG_BAD.includes(x.toLowerCase()) ? x : '';
+}
+function igUrl(v) { const x = igHandle(v); return x ? 'https://www.instagram.com/' + x + '/' : ''; }
+function igDmUrl(v) { const x = igHandle(v); return x ? 'https://ig.me/m/' + x : ''; }
+function fbUrl(v) {
+  v = String(v || '').trim(); if (!v) return '';
+  const m = /(?:facebook\.com|fb\.com|m\.me)\/([^\s"'<>)\]]+)/i.exec(v);
+  if (!m) return /^@?[\p{L}0-9.\-]{3,}$/u.test(v) ? 'https://www.facebook.com/' + v.replace(/^@/, '') : '';
+  const path = m[1], seg = path.split(/[/?#]/).filter(Boolean);
+  if (!seg.length || FB_BAD.includes(seg[0].toLowerCase())) return '';
+  if (/^profile\.php/i.test(seg[0])) { const id = /[?&]id=(\d+)/.exec(path); return id ? 'https://www.facebook.com/profile.php?id=' + id[1] : ''; }
+  const keep = ['pages', 'people', 'p'].includes(seg[0].toLowerCase()) ? path.split(/[?#]/)[0].replace(/\/$/, '') : seg[0];
+  return 'https://www.facebook.com/' + keep;
+}
+const plain = (x) => String(x || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+const normName = (x) => plain(x).replace(/drummondville|\binc\b|\bltee\b/g, '').replace(/[^a-z0-9]/g, '');
+const GENERIC = ['les', 'des', 'the', 'and', 'chez', 'aux', 'drummondville', 'inc', 'ltee', 'restaurant', 'salon', 'cafe', 'coiffure', 'garage', 'centre', 'clinique', 'boutique', 'studio', 'resto', 'bar', 'quebec'];
+// Le nom du compte ressemble-t-il au nom du commerce?
+function looksLike(name, url) {
+  const acc = plain(decodeURIComponent(String(url).replace(/^https?:\/\/[^/]+\//, ''))).replace(/[^a-z0-9]/g, '');
+  const full = normName(name);
+  if (!acc || !full) return false;
+  if (acc.includes(full) || (acc.length >= 4 && full.includes(acc.replace('drummondville', '')) && acc.replace('drummondville', '').length >= 4)) return true;
+  return plain(name).split(/[^a-z0-9]+/).some((w) => w.length >= 4 && !GENERIC.includes(w) && acc.includes(w));
+}
 function webUrl(v) { v = String(v || '').trim(); if (!v) return ''; return v.startsWith('http') ? v : 'https://' + v; }
 function messengerUrl(fb) {
   if (!fb) return '';
@@ -145,7 +176,7 @@ async function overpass(q) {
   }
   throw new Error(errs.join(' | '));
 }
-function fromOsm(el, cfg) {
+function fromOsm(el, cfg, allowNoContact = false) {
   const t = el.tags || {};
   const name = (t.name || '').trim();
   if (!name) return null;
@@ -153,7 +184,8 @@ function fromOsm(el, cfg) {
   if (cfg.exclude.some((x) => x && low.includes(x.toLowerCase()))) return null;
   let cat = '';
   for (const k of ['amenity', 'shop', 'leisure', 'craft', 'office', 'tourism', 'healthcare']) {
-    if (t[k]) { cat = CAT_FR[t[k]] || String(t[k]).replace(/_/g, ' '); if (cat === 'yes') cat = k; break; }
+    const tv = [t[k], t['construction:' + k], t['proposed:' + k]].find((x) => x && x !== 'construction' && x !== 'vacant');
+    if (tv) { cat = CAT_FR[tv] || String(tv).replace(/_/g, ' '); if (cat === 'yes') cat = k; break; }
   }
   const street = [t['addr:housenumber'], t['addr:street']].filter(Boolean).join(' ');
   const p = {
@@ -166,12 +198,12 @@ function fromOsm(el, cfg) {
     instagram: igUrl(t.instagram || t['contact:instagram']),
   };
   if (isSocial(p.website)) {
-    if (/facebook/i.test(p.website) && !p.facebook) p.facebook = p.website;
-    if (/instagram/i.test(p.website) && !p.instagram) p.instagram = p.website;
+    if (/facebook/i.test(p.website) && !p.facebook) p.facebook = fbUrl(p.website);
+    if (/instagram/i.test(p.website) && !p.instagram) p.instagram = igUrl(p.website);
     p.website = '';
   }
   const contactable = p.phone || p.website || p.email || p.facebook || p.instagram;
-  if (!contactable && !cfg.includeNoContact) return null;
+  if (!contactable && !cfg.includeNoContact && !allowNoContact) return null;
   return p;
 }
 
@@ -200,7 +232,8 @@ function heuristicScore(p) {
   if (p.phone) s += 5;
   if (p.email) s += 5;
   if (!p.website) s += 6;
-  return Math.max(20, Math.min(78, s));
+  s += { ouvre_bientot: 16, recent: 12, carte: 4 }[p.newKind] || 0;
+  return Math.max(20, Math.min(p.newKind ? 88 : 78, s));
 }
 const DEFAULT_AGENT = { name: 'Alexandre Laforce', role: 'Studio RDP', email: 'info@lamaisonrdp.com', phone: '', website: 'www.lamaisonrdp.com' };
 const LEGACY_SIG = 'Prénom Nom\nLa Maison RDP\n819 000-0000\nwww.lamaisonrdp.com';
@@ -215,20 +248,21 @@ function localDrafts(p, cfg = S.settings, agent = agentOf(p)) {
   const hk = hookFor(p).hook.replace(/vous|votre|vos/g, (m) => (v ? m : { vous: 'te', votre: 'ton', vos: 'tes' }[m]));
   const who = agentLabel(agent);
   const intro = `Je suis ${who}, ici à Drummondville. ${pf.pitch}`.trim();
+  const nl = p.newKind === 'ouvre_bientot' ? `J'ai vu que ${p.name} s'apprête à ouvrir: félicitations pour le projet!` : p.newKind === 'recent' ? `J'ai vu que ${p.name} a ouvert récemment: félicitations!` : '';
   const email_body = `Bonjour,
 
 ${intro}
 
-En découvrant ${p.name}, je me suis dit qu'${hk} pourrait vraiment ${T('vous démarquer', 'te démarquer')}.
+${nl ? nl + ' Les premières semaines sont le meilleur moment pour se faire connaître.\n\n' : ''}En découvrant ${p.name}, je me suis dit qu'${hk} pourrait vraiment ${T('vous démarquer', 'te démarquer')}.
 
 ${T('Seriez-vous ouvert', 'Serais-tu ouvert')} à en discuter 10 minutes cette semaine? ${T('Je peux aussi vous envoyer', "Je peux aussi t'envoyer")} un petit exemple avant.
 
 ${agent.signature}
 
 ${T('Si ce n\'est pas pertinent, répondez simplement « non merci » et je ne vous écrirai plus.', 'Si ce n\'est pas pertinent, réponds simplement « non merci » et je ne t\'écrirai plus.')}`;
-  const dm = `Bonjour! Je suis ${who}, ici à Drummondville. J'ai découvert ${p.name} et je pense qu'${hk} pourrait ${T('vous', 'te')} faire beaucoup de bien. ${T('Ça vous dirait que je vous envoie', "Ça te dirait que je t'envoie")} un petit exemple?`;
+  const dm = `Bonjour! Je suis ${who}, ici à Drummondville. ${nl || `J'ai découvert ${p.name}.`} Je pense qu'${hk} pourrait ${T('vous', 'te')} faire beaucoup de bien. ${T('Ça vous dirait que je vous envoie', "Ça te dirait que je t'envoie")} un petit exemple?`;
   const call_script = `1. « Bonjour, ici ${who}, à Drummondville. ${T('Je vous dérange 30 secondes?', 'Je te dérange 30 secondes?')} »
-2. « J'ai découvert ${p.name} et je pensais à ${hk}. »
+2. « ${nl || `J'ai découvert ${p.name}.`} Je pensais à ${hk}. »
 3. « ${T('Ça vous intéresserait que je vous envoie', "Ça t'intéresserait que je t'envoie")} un exemple par courriel ou Messenger? »
 4. Si non: « Aucun problème, bonne journée! » — Si oui: noter son courriel et mettre le prospect à « contacté ».`;
   return { email_subject: `Un Reel pour ${p.name}?`, email_body, dm, call_script, source: 'modele', at: new Date().toISOString() };
@@ -336,6 +370,7 @@ async function discover(n) {
         const p = fromOsm(el, cfg);
         if (!p || S.seen[p.osm]) continue;
         S.seen[p.osm] = 1;
+        if (S.prospects.some((x) => normName(x.name) && normName(x.name) === normName(p.name) && (!x.address || !p.address || x.address === p.address))) continue;
         S.prospects.push(newProspect(p));
         found++;
       }
@@ -416,6 +451,10 @@ function prospectData(p) {
     nom: p.name, categorie: p.category, adresse: p.address, telephone: p.phone, site_web: p.website || null,
     courriel_connu: p.email || null, facebook: p.facebook || null, instagram: p.instagram || null,
     notes_du_proprietaire: p.notes || '',
+    nouveaute: ['ouvre_bientot', 'recent'].includes(p.newKind) ? {
+      statut: p.newKind === 'recent' ? 'ouvert récemment' : 'ouvre bientôt', date: p.newDate || null, indice: p.newNote || '',
+      consigne: "Tu peux féliciter pour l'ouverture et proposer du contenu de lancement. N'affirme aucune date ni autre détail.",
+    } : undefined,
     analyse_precedente: p.ai && p.analysis ? { resume: p.analysis.resume, besoins_video: p.analysis.besoins_video, angle: p.analysis.angle } : undefined,
   };
 }
@@ -438,6 +477,7 @@ function extractJson(text) {
   }
   throw new Error('aucun JSON valide dans la réponse');
 }
+const LAST = { sources: [], grounded: false };
 async function gemini(system, user, tools, model, maxAttempts = 3) {
   const key = S.settings.geminiKey;
   if (!key || !model) throw fatal('Clé Gemini ou modèle manquant (Réglages).');
@@ -446,7 +486,7 @@ async function gemini(system, user, tools, model, maxAttempts = 3) {
     contents: [{ role: 'user', parts: [{ text: user }] }],
     generationConfig: { temperature: 0.8, maxOutputTokens: 8192 },
   };
-  if (tools) body.tools = [{ url_context: {} }, { google_search: {} }];
+  if (tools) body.tools = Array.isArray(tools) ? tools.map((k) => ({ [k]: {} })) : [{ url_context: {} }, { google_search: {} }];
   let lastRate = '';
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     const r = await fetch(`${GEMINI}/models/${encodeURIComponent(model)}:generateContent`, {
@@ -454,6 +494,9 @@ async function gemini(system, user, tools, model, maxAttempts = 3) {
     });
     if (r.ok) {
       const j = await r.json();
+      const gm = (j.candidates || [])[0]?.groundingMetadata || {};
+      LAST.sources = (gm.groundingChunks || []).map((c) => c.web).filter((w) => w && /^https?:/.test(w.uri || ''));
+      LAST.grounded = LAST.sources.length > 0;
       const text = ((j.candidates || [])[0]?.content?.parts || []).map((p) => p.text || '').join('');
       if (!text) throw new Error('Réponse vide' + (j.promptFeedback?.blockReason ? ' (' + j.promptFeedback.blockReason + ')' : ''));
       return text;
@@ -529,6 +572,217 @@ function cleanResult(r) {
     },
   };
 }
+// Recherche web obligatoire: on n'accepte jamais une réponse « de mémoire », elle inventerait des liens.
+async function geminiWeb(system, user) {
+  const first = S.settings.webModel;
+  const chain = [...new Set([...(first ? [first] : []), ...modelChain()])].slice(0, 4);
+  let lastErr;
+  for (const m of chain) {
+    if (RUN.stop) throw fatal('Arrêté.');
+    try {
+      const text = await gemini(system, user, ['google_search'], m, 1);
+      if (!LAST.grounded) throw new Error("l'IA n'a pas fait de recherche web");
+      const out = extractJson(text);
+      S.settings.webModel = m;
+      return out;
+    } catch (e) {
+      if (e.fatal && !e.modelIssue) throw e;
+      lastErr = e; log(`Recherche web avec ${m}: ${e.message}`);
+    }
+  }
+  const er = new Error('Recherche web IA indisponible: ' + (lastErr ? lastErr.message : 'aucun modèle'));
+  er.web = true; er.quota = !!(lastErr && (lastErr.rate || lastErr.modelIssue)); throw er;
+}
+
+// Lit la page d'accueil du commerce (service gratuit r.jina.ai) et en extrait les vrais liens.
+async function readSite(url) {
+  let best = '';
+  for (const headers of [{ 'X-Return-Format': 'html' }, {}]) {
+    const ctl = new AbortController(), to = setTimeout(() => ctl.abort(), 25000);
+    try {
+      const r = await fetch('https://r.jina.ai/' + url, { headers, signal: ctl.signal });
+      if (r.ok) best = await r.text();
+      if (/facebook\.com|instagram\.com/i.test(best)) break;
+    } catch (e) { /* on tente l'autre format */ } finally { clearTimeout(to); }
+  }
+  return best;
+}
+function linksFrom(text) {
+  const t = String(text || '').replace(/\\\//g, '/').replace(/&amp;/g, '&');
+  const uniq = (a) => [...new Map(a.filter(Boolean).map((x) => [x.toLowerCase(), x])).values()];
+  const grab = (re, fn) => uniq([...t.matchAll(re)].map((m) => fn(m[0])));
+  return {
+    facebook: grab(/(?:facebook\.com|fb\.com|m\.me)\/[^\s"'<>)\]\\]+/gi, fbUrl),
+    instagram: grab(/instagram\.com\/[^\s"'<>)\]\\]+/gi, igUrl),
+    emails: uniq([...t.matchAll(/mailto:([^\s"'<>)\]?]+@[^\s"'<>)\]?]+\.[a-z]{2,})/gi)].map((m) => m[1])).filter((e) => !/example|sentry|wix/i.test(e)),
+  };
+}
+function addCand(p, k, url) {
+  if (!url || p[k] === url) return;
+  p.cand = p.cand || {};
+  p.cand[k] = [...new Set([...(p.cand[k] || []), url])].slice(0, 3);
+}
+function setSocial(p, k, url, src) { p[k] = url; p.socialSrc = { ...(p.socialSrc || {}), [k]: src }; if (p.cand) delete p.cand[k]; }
+function cityOf(p) { return S.settings.areas.find((a) => plain(p.address).includes(plain(a))) || S.settings.areas[0] || 'Drummondville'; }
+
+async function siteContacts(p) {
+  if (!p.website || p.siteRead) return;
+  const text = await readSite(p.website);
+  if (!text) { log(`Site de ${p.name}: lecture impossible.`); return; }
+  p.siteRead = true;
+  const l = linksFrom(text);
+  for (const k of ['facebook', 'instagram']) {
+    if (p[k] || !l[k].length) continue;
+    const good = l[k].find((u) => looksLike(p.name, u)) || (l[k].length === 1 ? l[k][0] : '');
+    if (good) { setSocial(p, k, good, 'site'); log(`${p.name}: ${k} trouvé sur son site.`); } else l[k].forEach((u) => addCand(p, k, u));
+  }
+  if (!p.email && l.emails[0]) { p.email = l.emails[0]; p.emailGuess = false; }
+}
+
+async function deepContacts(p, useAi = true) {
+  await siteContacts(p);
+  if ((p.facebook && p.instagram) || !useAi || !S.settings.geminiKey || RUN.stop) { save(); return; }
+  const city = cityOf(p);
+  const sys = `Tu trouves les pages publiques OFFICIELLES d'un commerce. Utilise la recherche Google plusieurs fois, par exemple:
+- "${p.name}" ${city} instagram
+- site:instagram.com ${p.name} ${city}
+- "${p.name}" ${city} facebook
+- site:facebook.com ${p.name} ${city}
+Essaie aussi le nom sans accents, sans espaces ou abrégé, et le nom avec le type de commerce.
+RÈGLES: donne seulement une adresse vue dans les résultats de recherche. N'invente et ne devine JAMAIS une adresse. Attention aux homonymes d'autres villes. Pas de profil personnel: seulement la page du commerce.
+confiance "haute" = le nom ET la ville ou l'adresse concordent. "moyenne" = le nom concorde mais la ville n'est pas confirmée. Sinon null.
+Réponds uniquement avec ce JSON: {"facebook":{"url":"","confiance":"haute|moyenne"}|null,"instagram":{"url":"","confiance":"haute|moyenne"}|null,"site_web":""|null,"courriel":""|null,"telephone":""|null,"note":"une phrase"}`;
+  const r = await geminiWeb(sys, JSON.stringify({ nom: p.name, type: p.category, adresse: p.address, ville: city, telephone: p.phone, site_web: p.website, facebook_connu: p.facebook || null, instagram_connu: p.instagram || null }));
+  for (const [k, clean] of [['facebook', fbUrl], ['instagram', igUrl]]) {
+    const o = r[k], raw = o && typeof o.url === 'string' ? o.url : '';
+    const u = /facebook\.com|fb\.com|instagram\.com/i.test(raw) ? clean(raw) : '';
+    if (!u || p[k]) continue;
+    if (/haute/i.test(o.confiance || '') && looksLike(p.name, u)) setSocial(p, k, u, 'ia'); else addCand(p, k, u);
+  }
+  const mail = String(r.courriel || '').trim();
+  if (!p.email && /^[^\s@]+@[^\s@]+\.[a-z]{2,}$/i.test(mail)) { p.email = mail; p.emailGuess = true; }
+  if (!p.phone && String(r.telephone || '').replace(/\D/g, '').length >= 10) { p.phone = String(r.telephone); p.phoneGuess = true; }
+  if (!p.website && /^https?:\/\/[^\s]+\.[a-z]/i.test(r.site_web || '') && !isSocial(r.site_web)) {
+    p.website = r.site_web; p.websiteGuess = true;
+    if (!p.facebook || !p.instagram) await siteContacts(p);
+  }
+  p.deepDone = true; p.socialNote = String(r.note || '').slice(0, 200);
+  if (!p.ai) p.score = heuristicScore(p);
+  save();
+}
+const needSocial = (p) => p.status === 'nouveau' && !p.deepDone && (!p.facebook || !p.instagram);
+async function deepBatch(n) {
+  const todo = S.prospects.filter(needSocial).sort((a, b) => b.score - a.score).slice(0, n);
+  RUN.total = todo.length; let found = 0, ai = !!S.settings.geminiKey;
+  if (!todo.length) { log('Tous les prospects ont déjà été vérifiés.'); return 0; }
+  for (const p of todo) {
+    if (RUN.stop) break;
+    const before = !!p.facebook + !!p.instagram;
+    log('Réseaux sociaux: ' + p.name);
+    try { await deepContacts(p, ai); }
+    catch (e) { if (e.fatal) throw e; log(e.message); if (e.quota) { ai = false; log('Je continue sans IA: lecture des sites web seulement.'); } }
+    const now = !!p.facebook + !!p.instagram; found += now - before;
+    log(now > before ? `✓ ${p.name}: ${now - before} page(s) trouvée(s)` : p.cand && Object.keys(p.cand).length ? `${p.name}: page possible à confirmer` : `${p.name}: rien trouvé`);
+    RUN.done++; save(); paintRun();
+    if (ai && RUN.done < todo.length) await sleep(Math.max(12, S.settings.delaySec) * 1000);
+  }
+  log(`${found} page(s) ajoutée(s).`);
+  return found;
+}
+
+// ---------- entreprises nouvelles ou à venir ----------
+const NEW_LBL = { ouvre_bientot: 'Ouvre bientôt', recent: 'Ouvert récemment', carte: 'Nouveau sur la carte' };
+function newOsmQuery(area, since) {
+  const f = [];
+  for (const k of ['shop', 'amenity', 'craft', 'office', 'leisure', 'tourism']) {
+    f.push(`nwr["construction:${k}"]["name"](area.a);`, `nwr["proposed:${k}"]["name"](area.a);`, `nwr["${k}"]["name"](newer:"${since}")(area.a);`);
+  }
+  f.push('nwr["opening_date"]["name"](area.a);');
+  return `[out:json][timeout:60][maxsize:67108864];area["boundary"="administrative"]["name"="${area.replace(/["\\]/g, '')}"]->.a;(${f.join('')});out center meta 400;`;
+}
+function classifyNew(el, days, now = Date.now()) {
+  const t = el.tags || {}, lim = now - days * 864e5;
+  const od = /^\d{4}(-\d{2}){0,2}$/.test(t.opening_date || '') ? t.opening_date : '';
+  if (od) {
+    const d = Date.parse(od.length === 4 ? od + '-12-31' : od.length === 7 ? od + '-28' : od);
+    if (d > now) return { newKind: 'ouvre_bientot', newDate: od, newNote: "Date d'ouverture indiquée sur OpenStreetMap" };
+    return d >= lim ? { newKind: 'recent', newDate: od, newNote: "Date d'ouverture indiquée sur OpenStreetMap" } : null;
+  }
+  const ts = Date.parse(el.timestamp || '');
+  if (Object.keys(t).some((k) => /^(construction|proposed):/.test(k))) return ts >= now - 730 * 864e5 ? { newKind: 'ouvre_bientot', newDate: '', newNote: 'En construction ou en projet sur OpenStreetMap' } : null;
+  if (el.version === 1 && ts >= lim) {
+    if (t.amenity && !t.shop && !CAT_FR[t.amenity]) return null;
+    return { newKind: 'carte', newDate: '', newNote: 'Ajouté récemment sur OpenStreetMap: peut être nouveau, ou simplement ajouté à la carte' };
+  }
+  return null;
+}
+function markNew(p, info) {
+  Object.assign(p, info);
+  if (!p.ai) p.score = heuristicScore(p);
+  if (p.drafts?.source === 'modele' && !p.drafts.edited) p.drafts = localDrafts(p);
+}
+async function newFromOsm() {
+  const cfg = S.settings, since = new Date(Date.now() - cfg.newDays * 864e5).toISOString().slice(0, 19) + 'Z';
+  let found = 0;
+  for (const a of cfg.areas) {
+    if (RUN.stop) break;
+    log('Nouveautés sur la carte: ' + a);
+    for (const el of await overpass(newOsmQuery(a, since))) {
+      const info = classifyNew(el, cfg.newDays);
+      const b = info && fromOsm(el, cfg, true);
+      if (!b) continue;
+      info.newSource = 'https://www.openstreetmap.org/' + b.osm;
+      const old = S.prospects.find((x) => x.osm === b.osm || (normName(x.name) && normName(x.name) === normName(b.name)));
+      if (old) { if (!old.newKind && old.status === 'nouveau') { markNew(old, info); found++; } continue; }
+      if (S.seen[b.osm]) continue;
+      S.seen[b.osm] = 1; S.prospects.push(newProspect({ ...b, ...info })); found++;
+    }
+    save();
+  }
+  log(`${found} nouveauté(s) sur la carte.`);
+  return found;
+}
+async function newFromWeb(n = 10) {
+  const cfg = S.settings, today = new Date().toLocaleDateString('fr-CA', { dateStyle: 'long' }), months = Math.max(1, Math.round(cfg.newDays / 30));
+  const sys = `Tu repères les commerces NOUVEAUX dans une région du Québec pour un studio vidéo local. Date d'aujourd'hui: ${today}.
+Fais plusieurs recherches Google, par exemple: "nouveau commerce" ${cfg.areas[0]}, "ouvre ses portes" ${cfg.areas[0]}, "ouverture prochaine" ${cfg.areas[0]}, "nouveau restaurant" ${cfg.areas[0]}, "coming soon" ${cfg.areas[0]}, "inauguration" ${cfg.areas[0]}, et les nouvelles locales (L'Express de Drummondville, Vingt55, chambre de commerce).
+Garde seulement: les commerces ouverts depuis moins de ${months} mois, ou dont l'ouverture est annoncée. Vérifie la DATE de l'article: ignore les vieux articles et les déménagements anciens. Ignore les grandes chaînes et les projets sans nom.
+N'invente rien: chaque commerce doit venir d'un résultat de recherche. Aucun nom de personne privée. Liste vide si tu ne trouves rien.
+Réponds uniquement avec ce JSON (maximum ${n}): {"entreprises":[{"nom":"","type":"","adresse":"","statut":"ouvre_bientot|recent","date_ouverture":"","preuve":"ce que dit la source, en une phrase courte dans tes mots","source_url":"","site_web":null,"facebook":null,"instagram":null}]}`;
+  log('Recherche web des nouvelles entreprises…');
+  const r = await geminiWeb(sys, 'Villes: ' + cfg.areas.join(', ') + '. Déjà connus, à ne pas répéter: ' + (S.prospects.filter((p) => p.newKind).slice(-40).map((p) => p.name).join(', ') || 'aucun'));
+  const src = LAST.sources; let found = 0;
+  for (const e of Array.isArray(r.entreprises) ? r.entreprises.slice(0, n) : []) {
+    const name = String(e?.nom || '').trim(), key = normName(name);
+    if (!key || !e.preuve || cfg.exclude.some((x) => x && name.toLowerCase().includes(x.toLowerCase()))) continue;
+    const info = {
+      newKind: e.statut === 'ouvre_bientot' ? 'ouvre_bientot' : 'recent', newDate: String(e.date_ouverture || '').slice(0, 40), newNote: String(e.preuve).slice(0, 240),
+      newSource: /^https?:\/\/[^\s"<>]+$/.test(e.source_url || '') ? e.source_url : (src[0] || {}).uri || '', newWeb: true,
+    };
+    const old = S.prospects.find((x) => normName(x.name) === key);
+    if (old) { if (old.status === 'nouveau' && !old.newWeb) { markNew(old, info); found++; } continue; }
+    if (S.seen['web/' + key]) continue;
+    S.seen['web/' + key] = 1;
+    const p = newProspect({ osm: 'web/' + key, name, category: String(e.type || '').slice(0, 60), address: String(e.adresse || '').slice(0, 120), phone: '', email: '', facebook: '', instagram: '',
+      website: /^https?:\/\//.test(e.site_web || '') && !isSocial(e.site_web) ? e.site_web : '', ...info });
+    addCand(p, 'facebook', /facebook\.com/i.test(e.facebook || '') ? fbUrl(e.facebook) : '');
+    addCand(p, 'instagram', /instagram\.com/i.test(e.instagram || '') ? igUrl(e.instagram) : '');
+    S.prospects.push(p); found++;
+  }
+  log(`${found} nouveauté(s) sur le web.`); save();
+  return found;
+}
+async function findNew() {
+  let found = 0, errs = 0;
+  try { found += await newFromOsm(); } catch (e) { errs++; log('Carte indisponible: ' + e.message.slice(0, 160)); }
+  if (S.settings.geminiKey && !RUN.stop) { try { found += await newFromWeb(); } catch (e) { errs++; log(e.message); } }
+  else if (!S.settings.geminiKey) log('Ajoute ta clé Gemini pour chercher aussi dans les nouvelles locales.');
+  if (errs && !found) throw new Error('Recherche incomplète: voir le journal ci-dessus.');
+  curFilter = 'new'; curSort = 'recent';
+  toast(found ? `${found} nouveauté(s) trouvée(s)` : 'Rien de nouveau pour cette fois', 4000);
+  if (found) location.hash = '#tous';
+}
+
 async function analyzeProspect(p) {
   const web = !!S.settings.useTools;
   const r = cleanResult(await geminiJson(buildSystem(S.settings, web, agentOf(p)), buildUser(p), web));
@@ -536,8 +790,8 @@ async function analyzeProspect(p) {
   const usable = r.drafts.email_body && r.drafts.dm;
   if (usable && !p.drafts?.edited) p.drafts = { ...r.drafts, source: 'ia', at: new Date().toISOString() };
   if (!p.email && r.emails[0]) { p.email = r.emails[0]; p.emailGuess = true; }
-  if (!p.facebook && r.socials.facebook) p.facebook = r.socials.facebook;
-  if (!p.instagram && r.socials.instagram) p.instagram = r.socials.instagram;
+  addCand(p, 'facebook', p.facebook ? '' : fbUrl(r.socials.facebook));
+  addCand(p, 'instagram', p.instagram ? '' : igUrl(r.socials.instagram));
 }
 /* Écrit (ou réécrit) les messages d'approche d'un prospect avec l'IA.
    opts: { tone, instruction, web, kinds: 'tous'|'courriel'|'dm'|'appel' } */
@@ -594,9 +848,16 @@ async function runBatch(n) {
     found = await discover(n);
     const todo = S.prospects.filter((p) => !p.ai && p.attempts < 3).sort((a, b) => b.score - a.score).slice(0, n);
     RUN.total = todo.length;
+    let deepAi = S.settings.autoDeep;
     log(`${found} nouveau(x) trouvé(s). Personnalisation IA de ${todo.length} prospect(s)…`);
     for (const p of todo) {
       if (RUN.stop) break;
+      if (needSocial(p)) {
+        log('Réseaux sociaux: ' + p.name);
+        try { await deepContacts(p, deepAi); } catch (e) { log(e.message); if (e.quota) { deepAi = false; log('Je continue sans la recherche web IA.'); } if (e.fatal) break; }
+        if (deepAi && p.deepDone) await sleep(Math.max(12, S.settings.delaySec) * 1000);
+        if (RUN.stop) break;
+      }
       log('Analyse: ' + p.name);
       try { await analyzeProspect(p); done++; RUN.done = done; }
       catch (e) { log('Erreur: ' + e.message); if (e.fatal || e.rate || e.modelIssue) break; p.attempts++; }
@@ -627,14 +888,14 @@ const avatar = (p, big) => `<div class="avatar ${big ? 'lg' : ''}" style="backgr
 const srcTag = (p) => (p.drafts?.source === 'ia' ? '<span class="tag ai">✨ Messages IA</span>' : '<span class="tag tpl">Messages modèle</span>');
 const sameDay = (iso) => iso && new Date(iso).toDateString() === new Date().toDateString();
 function counts() {
-  const c = { attente: 0 }; STATUSES.forEach((s) => (c[s] = 0));
+  const c = { attente: 0, new: S.prospects.filter((p) => p.newKind).length, nosoc: S.prospects.filter((p) => !p.facebook && !p.instagram).length }; STATUSES.forEach((s) => (c[s] = 0));
   S.prospects.forEach((p) => { c[p.status]++; if (!p.ai && p.attempts < 3) c.attente++; });
   return c;
 }
 function pcard(p) {
   const idea = p.analysis?.resume || 'Idée: ' + hookFor(p).hook;
   return `<a class="pc" href="#p-${p.n}"><div class="pcard">${avatar(p)}
-    <div class="grow"><div class="nm">${h(p.name)}</div>
+    <div class="grow"><div class="nm">${h(p.name)}</div>${p.newKind ? `<span class="tag new">🆕 ${NEW_LBL[p.newKind]}</span>` : ''}
     <div class="mut">${h(p.category || 'Commerce')}${p.address ? ' · ' + h(shortAddr(p.address)) : ''}${p.status !== 'nouveau' ? ' · ' + h(p.status) : ''}${S.agents.length > 1 ? ' · 👤 ' + h(agentOf(p).name) : ''}</div>
     <div class="rs">${h(idea)}</div>
     <div class="chan">${p.email ? ic('mail') : ''}${p.facebook ? ic('msg') : ''}${p.instagram ? ic('insta') : ''}${p.phone ? ic('phone') : ''}${p.website ? ic('globe') : ''}</div></div>
@@ -672,14 +933,18 @@ function viewToday() {
     <div class="mut" style="margin-top:4px">Ses coordonnées et sa signature sont utilisées dans les messages.</div>
     <div class="btns"><button class="primary block" data-act="run" ${RUN.active ? 'disabled' : ''}>${ic('zap')} Lancer la recherche</button></div>
     <div class="mut" style="margin-top:8px">Garde l'écran allumé pendant la recherche. Les messages sont prêts tout de suite; l'IA les personnalise ensuite.${c.attente ? ` ${c.attente} prospect(s) en attente de personnalisation IA.` : ''}</div></div>
+  <div class="card"><h2>🆕 Nouvelles entreprises</h2><div class="mut">Commerces ouverts depuis peu ou qui ouvrent bientôt: sur la carte et dans les nouvelles locales.</div>
+    <div class="btns"><button class="primary" data-act="findnew" ${RUN.active ? 'disabled' : ''}>${ic('search')} Chercher les nouveautés</button>${c.new ? `<button data-act="shownew">Voir (${c.new})</button>` : ''}</div></div>
+  <div class="card"><h2>Pages Facebook et Instagram</h2><div class="mut">${S.prospects.filter(needSocial).length} prospect(s) à vérifier. Je lis leur site web, puis l'IA cherche sur Google.</div>
+    <div class="btns"><button data-act="deepall" ${RUN.active || !S.prospects.some(needSocial) ? 'disabled' : ''}>${ic('insta')} Trouver leurs pages (${Math.min(s.perRun, S.prospects.filter(needSocial).length)})</button></div></div>
   <div class="sec"><h2>Meilleures occasions</h2><a href="#tous" class="mut">Voir tout</a></div>
   ${best.map(pcard).join('') || `<div class="card empty">${emptyArt}<div><b>Aucun prospect pour l'instant</b></div><div class="mut">Appuie sur « Lancer la recherche » ou ajoute un commerce avec le bouton +.</div></div>`}</div>`;
 }
-const FILTERS = [['tous', 'Tous'], ['nouveau', 'À contacter'], ['contacté', 'Contactés'], ['répondu', 'Réponses'], ['client', 'Clients'], ['rejeté', 'Rejetés']];
+const FILTERS = [['tous', 'Tous'], ['nouveau', 'À contacter'], ['contacté', 'Contactés'], ['répondu', 'Réponses'], ['client', 'Clients'], ['rejeté', 'Rejetés'], ['new', '🆕 Nouveautés'], ['nosoc', 'Sans réseaux']];
 let curFilter = 'tous', curSort = 'score', curQ = '', curTab = 'email';
 function listItems() {
   let items = S.prospects.slice();
-  if (curFilter !== 'tous') items = items.filter((p) => p.status === curFilter);
+  if (curFilter !== 'tous') items = items.filter((p) => (curFilter === 'new' ? p.newKind : curFilter === 'nosoc' ? !p.facebook && !p.instagram : p.status === curFilter));
   if (curQ) { const q = curQ.toLowerCase(); items = items.filter((p) => `${p.name} ${p.category} ${p.address}`.toLowerCase().includes(q)); }
   if (curSort === 'nom') items.sort((a, b) => a.name.localeCompare(b.name, 'fr'));
   else if (curSort === 'recent') items.sort((a, b) => b.n - a.n);
@@ -697,6 +962,17 @@ function viewList() {
   <div class="chips">${FILTERS.map(([f, l]) => `<button class="chip ${curFilter === f ? 'on' : ''}" data-act="filter" data-f="${f}">${l}${f !== 'tous' ? ' · ' + c[f] : ' · ' + S.prospects.length}</button>`).join('')}</div>
   <div class="row sb"><span class="mut">Trier par</span><select id="sort" style="width:auto"><option value="score" ${curSort === 'score' ? 'selected' : ''}>Meilleur score</option><option value="recent" ${curSort === 'recent' ? 'selected' : ''}>Plus récents</option><option value="nom" ${curSort === 'nom' ? 'selected' : ''}>Nom</option></select></div>
   <div id="plist">${plistHtml()}</div></div>`;
+}
+function socialCard(p, hasKey) {
+  const g = (site) => 'https://www.google.com/search?q=' + encodeURIComponent(`${p.name} ${cityOf(p)} ${site}`);
+  const SRC = { site: 'trouvé sur son site web', ia: "trouvé par l'IA, à vérifier", moi: 'ajouté par toi' };
+  const row = (k, label, ph) => `<label for="so_${k}">${label}${p[k] && p.socialSrc?.[k] ? ` · <span class="mut">${SRC[p.socialSrc[k]]}</span>` : ''}</label>
+    <div class="row"><input id="so_${k}" class="grow" data-social="${k}" value="${h(p[k])}" placeholder="${ph}" autocapitalize="off" autocomplete="off"><a class="btn sm" href="${h(p[k] || g(k))}" target="_blank" rel="noopener">${p[k] ? 'Ouvrir' : 'Chercher'}</a></div>
+    ${!p[k] ? (p.cand?.[k] || []).map((u) => `<div class="cand"><a class="grow" href="${h(u)}" target="_blank" rel="noopener">${h(u.replace('https://www.', ''))}</a><button class="sm" data-act="usecand" data-k="${k}" data-u="${h(u)}">C'est eux</button></div>`).join('') : ''}`;
+  return `<div class="card"><h2>Réseaux sociaux</h2>${row('instagram', 'Instagram', '@compte ou lien')}${row('facebook', 'Facebook', 'Lien de la page')}
+    ${p.socialNote ? `<div class="mut" style="margin-top:8px">${h(p.socialNote)}</div>` : ''}
+    <div class="btns"><button class="${p.facebook && p.instagram ? '' : 'primary'}" data-act="deepone" data-n="${p.n}" ${RUN.active || (!hasKey && !p.website) ? 'disabled' : ''}>${ic('search')} Recherche approfondie</button></div>
+    <div class="mut" style="margin-top:6px">Rien trouvé? Appuie sur « Chercher », puis colle le lien ici.</div></div>`;
 }
 function viewDetail(n) {
   const p = S.prospects.find((x) => x.n === n);
@@ -720,6 +996,8 @@ function viewDetail(n) {
     ${q(p.phone, `<div class="mut">${ic('phone', 's')} ${h(p.phone)}</div>`)}</div>
 
   ${p.status !== 'nouveau' && p.contactedBy ? `<div class="warnbox">✅ Déjà ${h(p.status)} par <b>${h(p.contactedBy)}</b>${p.contactedAt ? ' le ' + h(new Date(p.contactedAt).toLocaleDateString('fr-CA', { dateStyle: 'medium' })) : ''}. Évite de le recontacter.</div>` : ''}
+  ${p.newKind ? `<div class="card"><h2>🆕 ${NEW_LBL[p.newKind]}${p.newDate ? ' · ' + h(p.newDate) : ''}</h2><p>${h(p.newNote)}</p><div class="mut">À vérifier avant d'écrire.${p.newSource ? ` <a href="${h(p.newSource)}" target="_blank" rel="noopener">Voir la source</a>` : ''}</div></div>` : ''}
+  ${socialCard(p, hasKey)}
   <div class="card"><div class="row sb"><h2>${p.ai ? 'Analyse IA' : 'Idée d\'approche'}</h2>${p.ai ? '<span class="tag ai">✨ IA</span>' : '<span class="tag tpl">Estimation</span>'}</div>
     ${p.ai ? `<p>${h(a.resume)}</p>${a.besoins_video?.length ? `<ul>${a.besoins_video.map((b) => `<li>${h(b)}</li>`).join('')}</ul>` : ''}
       ${a.angle ? `<p><b>Angle:</b> ${h(a.angle)}</p>` : ''}${a.raison_score ? `<div class="mut">Score ${p.score}: ${h(a.raison_score)}</div>` : ''}${a.limites ? `<div class="mut">Limites: ${h(a.limites)}</div>` : ''}`
@@ -735,7 +1013,7 @@ function viewDetail(n) {
       ${p.email ? '' : '<div class="mut" style="margin-top:6px">Aucun courriel connu: copie le message et envoie-le par Messenger ou via le formulaire de son site.</div>'}</div>
     <div class="panel ${curTab === 'dm' ? 'on' : ''}" data-p="dm"><textarea id="dm" data-field="dm" data-count="c_dm" style="min-height:170px">${h(d.dm)}</textarea><div class="counter" id="c_dm">${wc(d.dm)} mots</div>
       <div class="btns">${q(msgr, `<button class="primary" data-act="copyopen" data-id="dm" data-url="${h(msgr)}">${ic('msg')} Copier et ouvrir Messenger</button>`)}
-      ${q(p.instagram, `<button class="${msgr ? '' : 'primary'}" data-act="copyopen" data-id="dm" data-url="${h(p.instagram)}">${ic('insta')} Copier et ouvrir Instagram</button>`)}
+      ${q(p.instagram, `<button class="${msgr ? '' : 'primary'}" data-act="copyopen" data-id="dm" data-url="${h(igDmUrl(p.instagram) || p.instagram)}">${ic('insta')} Copier et écrire sur Instagram</button>`)}
       <button data-act="copy" data-id="dm">${ic('copy')} Copier</button></div></div>
     <div class="panel ${curTab === 'call' ? 'on' : ''}" data-p="call"><textarea id="cs" data-field="call_script" style="min-height:200px">${h(d.call_script)}</textarea>
       <div class="btns">${q(p.phone, `<a class="btn primary" href="tel:${h(p.phone)}">${ic('phone')} Appeler ${h(p.phone)}</a>`)}<button data-act="copy" data-id="cs">${ic('copy')} Copier</button></div></div>
@@ -812,6 +1090,8 @@ function viewSettings() {
     <label>Villes (une par ligne, nom exact comme sur OpenStreetMap)</label><textarea id="s_areas" style="min-height:70px">${h(s.areas.join('\n'))}</textarea>
     <label>Catégories</label>${Object.keys(GROUPS).map((g, i) => ck('g_' + i, s.groups.includes(g), h(g))).join('')}
     ${ck('s_nocontact', s.includeNoContact, 'Inclure les commerces sans aucune coordonnée')}
+    ${ck('s_deep', s.autoDeep, "Chercher leurs pages Facebook et Instagram sur Google avec l'IA à chaque recherche (utilise plus du quota gratuit)")}
+    <label>Une entreprise est « nouvelle » pendant (jours)</label><input type="number" id="s_new" value="${s.newDays}" min="30" max="730" inputmode="numeric">
     <label>Noms à ignorer (chaînes)</label><textarea id="s_excl" style="min-height:110px">${h(s.exclude.join('\n'))}</textarea>`, false)}
   ${sec(5, 'Avancé', `${ck('s_tools', s.useTools, "Laisser l'IA consulter le site web et chercher sur le web pendant l'analyse (plus lent, utilise plus du quota gratuit)")}`, false)}
   <div class="btns"><button class="primary block" data-act="savesettings">${ic('check')} Enregistrer</button></div>
@@ -861,6 +1141,7 @@ function render() {
   else html = viewToday();
   $('app').innerHTML = html;
   paintRun(); paintStatus();
+  if ($('foot')) $('foot').textContent = `RDP AI · version ${APP_VERSION} · mise à jour le ${new Date(APP_DATE + 'T12:00:00').toLocaleDateString('fr-CA', { dateStyle: 'long' })}`;
 }
 window.addEventListener('hashchange', () => { render(); window.scrollTo(0, 0); });
 
@@ -883,6 +1164,12 @@ document.addEventListener('input', (e) => {
 document.addEventListener('change', async (e) => {
   if (e.target.id === 'sort') { curSort = e.target.value; $('plist').innerHTML = plistHtml(); return; }
   if (e.target.id === 'agentSel') { S.activeAgent = e.target.value; save(); paintStatus(); toast('Prospecteur: ' + activeAgent().name); return; }
+  if (e.target.dataset.social) {
+    const p = curP(), k = e.target.dataset.social, raw = e.target.value.trim(); if (!p) return;
+    const u = k === 'facebook' ? fbUrl(raw) : igUrl(raw);
+    if (raw && !u) { toast('Ce lien ne ressemble pas à une page ' + (k === 'facebook' ? 'Facebook' : 'Instagram')); return; }
+    setSocial(p, k, u, 'moi'); save(); render(); toast(u ? 'Page enregistrée ✓' : 'Page retirée'); return;
+  }
   if (e.target.id === 'p_agent') { swapAgent(curP(), e.target.value); return; }
   if ((e.target.id !== 'imp' && e.target.id !== 'mrg') || !e.target.files[0]) return;
   try {
@@ -933,6 +1220,15 @@ document.addEventListener('click', async (e) => {
       if (p && confirm('Supprimer ce prospect?')) { S.prospects = S.prospects.filter((x) => x !== p); save(); location.hash = '#todo'; } break;
     case 'tpl':
       if (p && (!p.drafts?.edited || confirm('Remplacer tes modifications par le modèle?'))) { p.drafts = localDrafts(p); save(); render(); toast('Modèle appliqué'); } break;
+    case 'findnew': await busy('Recherche des nouvelles entreprises', findNew); break;
+    case 'shownew': curFilter = 'new'; location.hash = '#tous'; break;
+    case 'deepall': await busy('Recherche des pages Facebook et Instagram', async () => { const x = await deepBatch(S.settings.perRun); toast(`${x} page(s) trouvée(s)`, 4000); }); break;
+    case 'deepone': if (p) {
+      p.siteRead = false;
+      const ok = await busy('Recherche approfondie: ' + p.name, () => deepContacts(p));
+      if (ok) toast(p.instagram && p.facebook ? 'Facebook et Instagram trouvés ✓' : p.instagram ? 'Instagram trouvé ✓' : p.facebook ? 'Facebook trouvé, pas Instagram' : Object.keys(p.cand || {}).length ? 'Page possible: à confirmer' : 'Aucune page trouvée', 4000);
+    } break;
+    case 'usecand': if (p) { setSocial(p, b.dataset.k, b.dataset.u, 'moi'); save(); render(); toast('Page enregistrée ✓'); } break;
     case 'reanalyze': if (p) await busy('Analyse: ' + p.name, () => analyzeProspect(p)); break;
     case 'gen': {
       if (!p) break;
@@ -962,6 +1258,7 @@ document.addEventListener('click', async (e) => {
       s.dailyGoal = Math.max(1, Math.min(100, parseInt(val('s_goal'), 10) || 5));
       s.perRun = Math.max(1, Math.min(50, parseInt(val('s_per'), 10) || 10)); s.delaySec = Math.max(12, Math.min(60, parseInt(val('s_delay'), 10) || 12));
       s.areas = lines(val('s_areas')); s.exclude = lines(val('s_excl')); s.includeNoContact = $('s_nocontact').checked;
+      s.autoDeep = $('s_deep').checked; s.newDays = Math.max(30, Math.min(730, parseInt(val('s_new'), 10) || 180));
       s.groups = Object.keys(GROUPS).filter((g, i) => $('g_' + i).checked);
       for (const k of Object.keys(s.profile)) if ($('p_' + k)) s.profile[k] = val('p_' + k).trim();
       save(); toast('Réglages enregistrés ✓'); break;
@@ -1017,5 +1314,5 @@ document.addEventListener('click', async (e) => {
   }
 });
 
-if (typeof window !== 'undefined') window.PN = { get S() { return S; }, mergeData, swapAgent, buildSig, agentLabel, activeAgent, agentOf, migrate, runBatch, busy, extractJson, overpassQuery, fromOsm, cleanResult, pickDefault, messengerUrl, localDrafts, heuristicScore, hookFor, writeMessages, analyzeProspect, modelChain, newProspect, RUN, render };
+if (typeof window !== 'undefined') window.PN = { igHandle, igUrl, fbUrl, igDmUrl, looksLike, linksFrom, classifyNew, newOsmQuery, newFromOsm, newFromWeb, findNew, deepContacts, deepBatch, get S() { return S; }, mergeData, swapAgent, buildSig, agentLabel, activeAgent, agentOf, migrate, runBatch, busy, extractJson, overpassQuery, fromOsm, cleanResult, pickDefault, messengerUrl, localDrafts, heuristicScore, hookFor, writeMessages, analyzeProspect, modelChain, newProspect, RUN, render };
 render();

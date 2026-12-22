@@ -168,3 +168,7 @@ details.set>.in{padding:0 16px 16px}
 .back{display:inline-flex;align-items:center;gap:4px;color:var(--tx2);font-weight:650;margin:2px 0 6px;font-size:14.5px}
 
 .banner{display:block;width:100%;height:auto;border-radius:22px;border:1px solid var(--line2);box-shadow:var(--shadow);margin:0 0 4px}
+
+.foot{text-align:center;font-size:11px;opacity:.6;padding:14px 0 6px}
+.tag.new{display:inline-block;margin:3px 0;background:#16a34a22;color:#16a34a}
+.cand{display:flex;align-items:center;gap:8px;margin-top:8px;font-size:14px}.cand a{overflow-wrap:anywhere;min-width:0}
