@@ -2,7 +2,7 @@
 /* Prospection de nuit — version mobile gratuite.
    Commerces: OpenStreetMap (Overpass). IA: Gemini (palier gratuit). Données: sur ton téléphone. */
 
-const APP_VERSION = '3.1.0', APP_DATE = '2026-12-22';
+const APP_VERSION = '3.2.0', APP_DATE = '2026-12-22';
 const KEY = 'pn_data_v1';
 const OVERPASS = [
   'https://overpass-api.de/api/interpreter', 'https://lz4.overpass-api.de/api/interpreter', 'https://z.overpass-api.de/api/interpreter',
@@ -57,7 +57,7 @@ function defaults() {
         tone: 'Chaleureux, direct, humain, québécois naturel. Pas de jargon marketing.',
       },
     },
-    prospects: [], seen: {}, comboIdx: 0, nextN: 1, lastRun: null, agents: [], activeAgent: '', ai: { cool: {}, use: {}, lim: {}, bad: {}, list: {} },
+    prospects: [], seen: {}, comboIdx: 0, nextN: 1, lastRun: null, agents: [], activeAgent: '', ai: { cool: {}, use: {}, lim: {}, bad: {}, list: {} }, sync: null,
   };
 }
 function normalize(s) {
@@ -69,8 +69,10 @@ function loadState() {
   try { s = JSON.parse(localStorage.getItem(KEY) || '{}'); } catch (e) { /* ignore */ }
   return normalize(s);
 }
+const NET = { es: null, ready: false, busy: false, state: 'off', msg: '', last: 0, sent: {}, t: 0, retry: 0, paint: 0 };
 let S = loadState();
 function save() {
+  syncSoon();
   try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) { toast('Stockage plein: exporte une sauvegarde (Réglages)'); }
 }
 
@@ -989,7 +991,7 @@ async function busy(label, fn) {
 /* ---------- affichage ---------- */
 const scoreCls = (p) => (!p.ai ? 'na' : p.score >= 80 ? 'hi' : p.score >= 50 ? 'mid' : 'lo');
 const ring = (p, big) => `<div class="ring ${scoreCls(p)} ${big ? 'lg' : ''}" style="--p:${p.score}" title="${p.ai ? 'Score IA' : 'Estimation (pas encore analysé par l\'IA)'}"><span>${p.score}</span></div>`;
-const avatar = (p, big) => `<div class="avatar ${big ? 'lg' : ''}" style="background:linear-gradient(135deg,hsl(${hue(p.name)} 62% 46%),hsl(${(hue(p.name) + 40) % 360} 62% 36%))">${h(initials(p.name))}</div>`;
+const avatar = (p, big) => `<div class="avatar ${big ? 'lg' : ''}" style="background:linear-gradient(135deg,hsl(${hue(p.name)} 14% 44%),hsl(${(hue(p.name) + 40) % 360} 12% 27%))">${h(initials(p.name))}</div>`;
 const srcTag = (p) => (p.drafts?.source === 'ia' ? '<span class="tag ai">✨ Messages IA</span>' : '<span class="tag tpl">Messages modèle</span>');
 const sameDay = (iso) => iso && new Date(iso).toDateString() === new Date().toDateString();
 function counts() {
@@ -1039,6 +1041,7 @@ function viewToday() {
     <div class="mut" style="margin-top:4px">Ses coordonnées et sa signature sont utilisées dans les messages.</div>
     <div class="btns"><button class="primary block" data-act="run" ${RUN.active ? 'disabled' : ''}>${ic('zap')} Lancer la recherche</button></div>
     <div class="mut" style="margin-top:8px">Garde l'écran allumé pendant la recherche. Les messages sont prêts tout de suite; l'IA les personnalise ensuite.${c.attente ? ` ${c.attente} prospect(s) en attente de personnalisation IA.` : ''}</div></div>
+  ${S.sync ? '' : `<a class="pc" href="#equipe"><div class="card"><h2>☁️ Partager entre appareils</h2><div class="mut">Mêmes données sur tous tes appareils et avec ton équipe. Touche pour configurer.</div></div></a>`}
   ${aiMini()}
   <div class="card"><h2>🆕 Nouvelles entreprises</h2><div class="mut">Commerces ouverts depuis peu ou qui ouvrent bientôt: sur la carte et dans les nouvelles locales.</div>
     <div class="btns"><button class="primary" data-act="findnew" ${RUN.active ? 'disabled' : ''}>${ic('search')} Chercher les nouveautés</button>${c.new ? `<button data-act="shownew">Voir (${c.new})</button>` : ''}</div></div>
@@ -1272,11 +1275,11 @@ function viewSettings() {
     <label>Noms à ignorer (chaînes)</label><textarea id="s_excl" style="min-height:110px">${h(s.exclude.join('\n'))}</textarea>`, false)}
   ${sec(5, 'Avancé', `${ck('s_tools', s.useTools, "Laisser l'IA consulter le site web et chercher sur le web pendant l'analyse (plus lent, utilise plus du quota gratuit)")}`, false)}
   <div class="btns"><button class="primary block" data-act="savesettings">${ic('check')} Enregistrer</button></div>
-  ${sec(6, 'Sauvegarde et remise à zéro', `<p class="mut">Tes données sont dans ce navigateur. Exporte une copie de temps en temps.</p>
+  ${sec(6, 'Sauvegarde et remise à zéro', `<p class="mut">${S.sync ? 'Tes données sont dans l\'espace partagé, avec une copie sur cet appareil.' : 'Tes données sont dans ce navigateur.'} Exporte une copie de temps en temps.</p>
     <div class="btns"><button data-act="export">Exporter</button><label class="btn" style="margin:0">Restaurer<input type="file" id="imp" accept=".json" hidden></label></div>
     <h3 style="margin-top:20px">Travailler à plusieurs</h3>
-    <p class="mut">Chaque prospecteur exporte son fichier. « Fusionner » ajoute les prospects de l'autre et garde le statut le plus avancé: un commerce déjà contacté par quelqu'un d'autre sera marqué comme tel, pour éviter les doublons.</p>
-    <div class="btns"><label class="btn" style="margin:0">Fusionner un fichier<input type="file" id="mrg" accept=".json" hidden></label></div>
+    <p class="mut">${S.sync ? 'Cet appareil est connecté à l\'espace partagé: rien à fusionner.' : 'Connecte tes appareils et ton équipe au même espace: tout se met à jour tout seul.'}</p>
+    <div class="btns"><a class="btn" href="#equipe">Espace partagé</a></div>
     <h3 style="margin-top:20px">Recommencer à zéro</h3>
     <p class="mut">Efface les prospects trouvés et repart de la première catégorie. Tes réglages et ta clé Gemini restent.</p>
     ${ck('r_keep', true, 'Garder les prospects déjà contactés, en réponse ou clients')}
@@ -1284,11 +1287,301 @@ function viewSettings() {
     <button class="ghost danger" data-act="resetall">${ic('trash', 's')} Tout effacer, réglages inclus</button></div>`, false)}</div>`;
 }
 
+/* ---------- espace partagé (Firebase Realtime Database) ----------
+   Chaque champ est synchronisé séparément: deux personnes peuvent modifier la même fiche.
+   sh = empreinte de ce que le serveur contient; tout ce qui en diffère est à envoyer. */
+const SHARED = ['profile', 'areas', 'groups', 'exclude', 'vouvoiement', 'tone', 'newDays', 'includeNoContact'];
+const LOCAL_ONLY = ['n', 'attempts'];
+const RULES = `{
+  "rules": {
+    "teams": {
+      "$code": {
+        ".read": "$code.length >= 30",
+        ".write": "$code.length >= 30"
+      }
+    }
+  }
+}`;
+const pid = (p) => String(p.osm || '').replace(/[^\w-]/g, '_');
+function hash(t) {
+  let a = 0xdeadbeef, b = 0x41c6ce57;
+  for (let i = 0; i < t.length; i++) { const c = t.charCodeAt(i); a = Math.imul(a ^ c, 2654435761); b = Math.imul(b ^ c, 1597334677); }
+  a = Math.imul(a ^ (a >>> 16), 2246822507) ^ Math.imul(b ^ (b >>> 13), 3266489909); b = Math.imul(b ^ (b >>> 16), 2246822507) ^ Math.imul(a ^ (a >>> 13), 3266489909);
+  return (4294967296 * (2097151 & b) + (a >>> 0)).toString(36);
+}
+function pack(o) {
+  const r = {};
+  for (const k of Object.keys(o)) if (!LOCAL_ONLY.includes(k) && /^\w+$/.test(k) && o[k] !== undefined && o[k] !== null) r[k] = JSON.stringify(o[k]);
+  return r;
+}
+function entities() {
+  const m = new Map();
+  S.agents.forEach((a) => m.set('a/' + a.id, pack(a)));
+  SHARED.forEach((k) => m.set('s/' + k, { v: JSON.stringify(S.settings[k]) }));
+  S.prospects.forEach((p) => { if (pid(p)) m.set('p/' + pid(p), pack(p)); });
+  return m;
+}
+const teamUrl = (c = S.sync) => `${c.url}/teams/${c.code}.json`;
+function syncSoon(ms = 1200) {
+  if (!S || !S.sync || !NET.ready) return;
+  clearTimeout(NET.t); NET.t = setTimeout(pushSync, ms);
+}
+function netState(st, msg = '') { NET.state = st; NET.msg = msg; if (st === 'ok' && S.sync) S.sync.at = Date.now(); paintStatus(); const e = $('teamstate'); if (e) e.innerHTML = teamState(); }
+// q = écritures explicites (suppressions). On ne déduit jamais une suppression d'une donnée absente.
+function dropRemote(kind, id, osm) {
+  if (!S.sync) return;
+  S.sync.q[`${kind}/${id}`] = null;
+  if (osm) S.sync.q['d/' + id] = JSON.stringify(osm);
+}
+async function pushSync() {
+  const c = S.sync;
+  if (!c || !NET.ready) return;
+  if (NET.busy) { syncSoon(1500); return; }
+  const ents = entities(), groups = [];
+  for (const [path, v] of Object.entries(c.q)) if (v === null && ents.has(path)) delete c.q[path]; else groups.push({ q: path, upd: { [path]: v } });
+  for (const [path, fields] of ents) {
+    const sh = c.sh[path] || {}, upd = {}, set = {};
+    for (const f of Object.keys(fields)) { const x = hash(fields[f]); if (sh[f] !== x) { upd[`${path}/${f}`] = fields[f]; set[f] = x; } }
+    for (const f of Object.keys(sh)) if (!(f in fields)) { upd[`${path}/${f}`] = null; set[f] = null; }
+    if (Object.keys(upd).length) groups.push({ path, upd, set });
+  }
+  if (!groups.length) { c.q = {}; if (NET.state !== 'ok') netState('ok'); return; }
+  NET.busy = true; netState('sync');
+  try {
+    while (groups.length) {
+      const part = [], body = {}; let n = 0;
+      while (groups.length && (n < 400)) { const g = groups.shift(); part.push(g); Object.assign(body, g.upd); if (g.set) for (const f of Object.keys(g.set)) NET.sent[`${g.path}/${f}`] = g.set[f]; n += Object.keys(g.upd).length; }
+      const r = await fetch(teamUrl(c) + '?print=silent', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      if (!r.ok) throw new Error(r.status === 401 || r.status === 403 ? 'accès refusé: vérifie les règles Firebase' : 'code ' + r.status);
+      if (S.sync !== c) return;
+      for (const g of part) {
+        if (g.q) { if (c.q[g.q] === g.upd[g.q]) delete c.q[g.q]; if (g.upd[g.q] === null) delete c.sh[g.q]; continue; }
+        const sh = (c.sh[g.path] = c.sh[g.path] || {});
+        for (const f of Object.keys(g.set)) { if (g.set[f] === null) delete sh[f]; else sh[f] = g.set[f]; }
+      }
+    }
+    netState('ok');
+  } catch (e) { netState('ko', e.message === 'Failed to fetch' ? 'hors ligne' : e.message); clearTimeout(NET.t); NET.t = setTimeout(pushSync, 20000); }
+  finally { NET.busy = false; try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) { /* save() avertit déjà */ } }
+}
+function localEnt(kind, id, create) {
+  if (kind === 's') return SHARED.includes(id) ? S.settings : null;
+  if (kind === 'a') {
+    let a = S.agents.find((x) => x.id === id);
+    if (!a && create) { a = { id, name: '', role: '', email: '', phone: '', website: '', signature: '' }; S.agents.push(a); }
+    return a;
+  }
+  let p = S.prospects.find((x) => pid(x) === id);
+  if (!p && create) { p = { osm: '', name: '', category: '', address: '', phone: '', website: '', email: '', facebook: '', instagram: '', notes: '', status: 'nouveau', score: 0, ai: false, created: '', n: S.nextN++, attempts: 0 }; NET.fresh = { id, p }; }
+  return p;
+}
+function safeVal(kind, f, v) {
+  if (kind !== 'p') return v;
+  if (['facebook', 'instagram', 'website', 'newSource'].includes(f)) return /^https?:\/\//i.test(v) ? v : '';
+  if (f === 'score') return Number(v) || 0;
+  if (f === 'status') return STATUSES.includes(v) ? v : 'nouveau';
+  if (f === 'newKind') return NEW_LBL[v] ? v : '';
+  return v;
+}
+function applyField(kind, id, f, json, ent) {
+  const path = `${kind}/${id}`, sh = (S.sync.sh[path] = S.sync.sh[path] || {}), prev = sh[f];
+  const rh = typeof json === 'string' ? hash(json) : undefined;
+  if (rh === prev) return false;
+  if (rh === undefined) delete sh[f]; else sh[f] = rh;
+  if (prev === undefined && rh !== undefined && NET.sent[`${path}/${f}`] === rh) return false; // écho de notre propre envoi
+  const key = kind === 's' ? id : f, cur = ent[key];
+  const lj = cur === undefined || cur === null ? undefined : JSON.stringify(cur), lh = lj === undefined ? undefined : hash(lj);
+  if (lh === rh) return false;
+  if (rh === undefined) { if (lh === prev && kind !== 's') { ent[key] = null; return true; } return false; }
+  let v; try { v = safeVal(kind, f, JSON.parse(json)); } catch (e) { return false; }
+  const changed = lh !== undefined && lh !== prev; // modifié ici depuis le dernier échange
+  if (changed && kind === 'p') {
+    if (f === 'status' && (RANK[cur] || 0) > (RANK[v] || 0)) return false;
+    if (f === 'notes' && cur && v && cur !== v) { ent.notes = v.includes(cur) ? v : cur.includes(v) ? cur : v + '\n— ' + cur; return true; }
+    if (f === 'drafts' && prev === undefined && cur.edited && !v.edited) return false;
+  }
+  if (changed && prev !== undefined && !['status', 'contactedAt', 'contactedBy'].includes(f)) return false;
+  ent[key] = v; return true;
+}
+function dropLocal(kind, id) {
+  delete S.sync.sh[`${kind}/${id}`];
+  if (kind === 'p') {
+    const p = S.prospects.find((x) => pid(x) === id); if (!p) return false;
+    S.prospects = S.prospects.filter((x) => x !== p); delete S.seen[p.osm]; return true;
+  }
+  if (kind === 'a' && S.agents.length > 1 && S.agents.some((x) => x.id === id)) {
+    S.agents = S.agents.filter((x) => x.id !== id);
+    if (S.activeAgent === id) S.activeAgent = S.agents[0].id;
+    return true;
+  }
+  return false;
+}
+function applyEnt(kind, id, data, whole) {
+  if (!/^[\w-]+$/.test(id) || !['p', 'a', 's'].includes(kind)) return false;
+  const path = `${kind}/${id}`;
+  if (data === null) return S.sync.sh[path] ? dropLocal(kind, id) : false;
+  if (typeof data !== 'object' || (S.sync.q[path] === null)) return false;
+  let ch = false; NET.fresh = null;
+  const ent = localEnt(kind, id, true); if (!ent) return false;
+  for (const f of Object.keys(data)) if (/^\w+$/.test(f) && !LOCAL_ONLY.includes(f) && !(kind === 'a' && f === 'id')) ch = applyField(kind, id, f, data[f], ent) || ch;
+  if (kind === 'a' && data.id) (S.sync.sh[path] = S.sync.sh[path] || {}).id = hash(data.id);
+  if (whole) for (const f of Object.keys(S.sync.sh[path] || {})) if (!(f in data)) ch = applyField(kind, id, f, null, ent) || ch;
+  if (NET.fresh) {
+    const p = NET.fresh.p; NET.fresh = null;
+    if (pid(p) !== id || !p.name) { delete S.sync.sh[path]; return ch; } // fiche incomplète: ignorée
+    S.prospects.push(p); S.seen[p.osm] = 1; ch = true;
+  }
+  return ch;
+}
+function applyTomb(id, json) {
+  const t = S.sync.tomb;
+  if (json === null) { if (t[id]) { delete S.seen[t[id]]; delete t[id]; } return false; }
+  let osm; try { osm = JSON.parse(json); } catch (e) { return false; }
+  if (typeof osm !== 'string') return false;
+  t[id] = osm;
+  const p = S.prospects.find((x) => pid(x) === id);
+  if (p && p.status !== 'nouveau') { S.sync.q['d/' + id] = null; return false; } // déjà contacté ici: on garde la fiche
+  if (p) dropLocal('p', id);
+  S.seen[osm] = 1; return !!p;
+}
+function applyAll(data) {
+  const c = S.sync; let ch = false;
+  if (!data) { c.sh = {}; c.joined = true; return false; } // espace vide: tout sera envoyé
+  if (!c.joined) {
+    for (const [id, a] of Object.entries(data.a || {})) {
+      let name = ''; try { name = JSON.parse(a.name); } catch (e) { /* ignore */ }
+      const mine = S.agents.find((x) => x.id !== id && plain(x.name).trim() === plain(name).trim());
+      if (!mine || !/^[\w-]+$/.test(id) || S.agents.some((x) => x.id === id)) continue;
+      S.prospects.forEach((p) => { if (p.agentId === mine.id) p.agentId = id; });
+      if (S.activeAgent === mine.id) S.activeAgent = id;
+      mine.id = id;
+    }
+    c.joined = true;
+  }
+  for (const k of ['s', 'a', 'p']) for (const id of Object.keys(data[k] || {})) ch = applyEnt(k, id, data[k][id], true) || ch;
+  for (const path of Object.keys(c.sh)) { const [k, id] = path.split('/'); if (k !== 's' && !(data[k] || {})[id]) ch = dropLocal(k, id) || ch; }
+  for (const id of Object.keys(c.tomb)) if (!(data.d || {})[id]) applyTomb(id, null);
+  for (const id of Object.keys(data.d || {})) ch = applyTomb(id, data.d[id]) || ch;
+  return ch;
+}
+function applyMsg(type, path, data) {
+  const base = path.split('/').filter(Boolean);
+  if (type === 'patch') {
+    let ch = false; const ents = {};
+    for (const k of Object.keys(data || {})) {
+      const seg = [...base, ...k.split('/').filter(Boolean)];
+      if (seg.length === 3) { const e = seg[0] + '/' + seg[1]; (ents[e] = ents[e] || {})[seg[2]] = data[k]; }
+    }
+    for (const e of Object.keys(ents)) { const [k, id] = e.split('/'); ch = applyEnt(k, id, ents[e], false) || ch; }
+    const rest = Object.keys(data || {}).filter((k) => base.length + k.split('/').filter(Boolean).length < 3).sort((a, b) => (a[0] === 'd') - (b[0] === 'd'));
+    for (const k of rest) ch = applyMsg('put', '/' + [...base, k].join('/'), data[k]) || ch;
+    return ch;
+  }
+  const [k, id, f] = base;
+  if (!k) return applyAll(data);
+  if (!id) { const all = { ...(data || {}) }; let ch = false; const known = k === 'd' ? Object.keys(S.sync.tomb) : Object.keys(S.sync.sh).filter((x) => x.startsWith(k + '/')).map((x) => x.slice(2));
+    for (const i of new Set([...known, ...Object.keys(all)])) ch = applyMsg('put', `/${k}/${i}`, all[i] === undefined ? null : all[i]) || ch; return ch; }
+  if (k === 'd') return applyTomb(id, data);
+  return f ? applyEnt(k, id, { [f]: data }, false) : applyEnt(k, id, data, true);
+}
+function onNet(type, ev) {
+  NET.last = Date.now();
+  let m; try { m = JSON.parse(ev.data); } catch (e) { return; }
+  if (!m || !S.sync) return;
+  const ch = applyMsg(type, m.path || '/', m.data);
+  if (m.path === '/' && type === 'put') NET.ready = true;
+  if (S.prospects.some((p) => !p.drafts)) S.prospects.forEach((p) => { if (!p.drafts) p.drafts = localDrafts(p); });
+  if (!S.agents.some((x) => x.id === S.activeAgent)) S.activeAgent = S.agents[0].id;
+  save(); netState('ok');
+  if (ch) softRender();
+}
+// N'efface pas ce que la personne est en train d'écrire.
+function softRender() {
+  clearTimeout(NET.paint);
+  NET.paint = setTimeout(() => {
+    const a = document.activeElement;
+    if (a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)) { softRender(); return; }
+    const y = window.scrollY; render(); window.scrollTo(0, y);
+  }, 700);
+}
+function stopSync() { if (NET.es) NET.es.close(); NET.es = null; NET.ready = false; clearTimeout(NET.t); clearTimeout(NET.retry); NET.state = 'off'; }
+function startSync() {
+  stopSync(); if (!S.sync || typeof EventSource === 'undefined') return;
+  netState('sync'); NET.last = Date.now();
+  const es = NET.es = new EventSource(teamUrl());
+  es.addEventListener('put', (e) => onNet('put', e));
+  es.addEventListener('patch', (e) => onNet('patch', e));
+  es.addEventListener('keep-alive', () => { NET.last = Date.now(); });
+  es.addEventListener('cancel', () => netState('ko', 'accès refusé: vérifie les règles Firebase'));
+  es.onerror = () => {
+    if (NET.es !== es) return;
+    NET.ready = false; netState('ko', navigator.onLine === false ? 'hors ligne' : 'connexion perdue, nouvel essai…');
+    if (es.readyState === 2) { clearTimeout(NET.retry); NET.retry = setTimeout(startSync, 20000); }
+  };
+}
+function newCode() { const A = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789'; return [...crypto.getRandomValues(new Uint8Array(36))].map((x) => A[x % A.length]).join(''); }
+function dbUrl(v) {
+  v = String(v || '').trim(); if (v && !/^https?:/i.test(v)) v = 'https://' + v;
+  const m = /^https:\/\/([a-z0-9-]+\.(?:firebaseio\.com|[a-z0-9-]+\.firebasedatabase\.app))(?:\/|$)/i.exec(v);
+  return m ? 'https://' + m[1].toLowerCase() : '';
+}
+const joinLink = () => location.origin + location.pathname + '#join=' + btoa(JSON.stringify([S.sync.url, S.sync.code])).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+function parseJoin(t) {
+  try {
+    const [u, c] = JSON.parse(atob(/#?join=([\w-]+)/.exec(t)[1].replace(/-/g, '+').replace(/_/g, '/')));
+    return dbUrl(u) && /^[\w-]{30,}$/.test(c) ? { url: dbUrl(u), code: c } : null;
+  } catch (e) { return null; }
+}
+async function dbCheck(url, code) {
+  let r;
+  try { r = await fetch(`${url}/teams/${code}.json?shallow=true`); } catch (e) { throw new Error('Base injoignable. Vérifie l\'adresse et ta connexion.'); }
+  if (r.status === 401 || r.status === 403) throw new Error('La base refuse l\'accès: colle les règles (étape 3), puis Publier.');
+  if (!r.ok) throw new Error('Base introuvable (code ' + r.status + '). Vérifie l\'adresse.');
+}
+function connectTeam(c) { S.sync = { url: c.url, code: c.code, sh: {}, q: {}, tomb: {}, joined: false, at: 0 }; save(); startSync(); }
+async function createTeam(v) {
+  const url = dbUrl(v); if (!url) throw new Error('Cette adresse ne ressemble pas à une base Firebase.');
+  const code = newCode(); await dbCheck(url, code);
+  const open = await fetch(`${url}/teams/test.json?shallow=true`).catch(() => null);
+  if (open && open.ok) throw new Error('Ta base est ouverte à tous: colle les règles (étape 3), puis Publier.');
+  connectTeam({ url, code });
+}
+async function joinTeam(t) {
+  const c = parseJoin(t); if (!c) throw new Error('Lien d\'équipe invalide ou incomplet.');
+  if (S.sync && S.sync.code === c.code) { toast('Déjà connecté à cet espace ✓'); return; }
+  const n = S.prospects.length;
+  if (!confirm('Rejoindre l\'espace partagé?' + (n ? `\nTes ${n} prospect(s) sur cet appareil y seront ajoutés et visibles par l'équipe.` : ''))) return;
+  await dbCheck(c.url, c.code); connectTeam(c); toast('Connecté ✓ Choisis ton nom de prospecteur.', 5000);
+}
+function teamState() {
+  const t = { ok: '🟢 À jour', sync: '🟡 Synchronisation…', ko: '🔴 ' + h(NET.msg || 'Hors ligne'), off: '⚪ Arrêté' }[NET.state];
+  return `<b>${t}</b><div class="mut">${S.prospects.length} prospect(s) · ${S.agents.length} prospecteur(s)${S.sync?.at ? ' · dernier échange ' + new Date(S.sync.at).toLocaleTimeString('fr-CA', { hour: '2-digit', minute: '2-digit' }) : ''}${NET.state === 'ko' ? '<br>Tes changements restent sur cet appareil et partiront au retour de la connexion.' : ''}</div>`;
+}
+function viewTeam() {
+  const top = `<div class="view"><button class="back ghost sm" data-act="back" style="border:0;padding:4px 6px;min-height:32px">${ic('back', 's')} Retour</button><h1>Espace partagé</h1>`;
+  if (S.sync) return `${top}<p class="mut">Les prospects, messages, statuts, notes et prospecteurs sont les mêmes sur tous les appareils connectés.</p>
+  <div class="card" id="teamstate">${teamState()}</div>
+  <div class="card"><h2>Ajouter un appareil ou une personne</h2><p class="mut">Envoie ce lien. En l'ouvrant, l'autre appareil se connecte au même espace.</p>
+    <div class="btns"><button class="primary" data-act="teamshare">${ic('send')} Partager le lien</button><button data-act="teamcopy">${ic('copy')} Copier</button></div>
+    <p class="mut">⚠️ Ce lien est une clé: quiconque l'a peut tout voir et modifier. Envoie-le seulement à ton équipe.</p></div>
+  <div class="card"><h2>Bon à savoir</h2><p class="mut">Chaque appareil choisit son prospecteur actif et garde ses propres clés d'IA. Un prospect contacté par quelqu'un est marqué chez tous.</p>
+    <div class="btns"><button class="ghost danger" data-act="teamleave">Déconnecter cet appareil</button></div></div></div>`;
+  return `${top}<p class="mut">Retrouve les mêmes données sur tous tes appareils et avec ton équipe, en direct.</p>
+  <div class="card"><h2>J'ai reçu un lien</h2><input id="t_join" placeholder="Colle le lien d'équipe ici" autocomplete="off"><div class="btns"><button data-act="teamjoin">Rejoindre</button></div></div>
+  <div class="card"><h2>Créer l'espace (une seule fois)</h2><p class="mut">Gratuit avec un compte Google, sans carte de crédit. Environ 5 minutes.</p>
+    <ol class="steps2">
+    <li>Ouvre <a href="https://console.firebase.google.com/" target="_blank" rel="noopener">console.firebase.google.com</a> et crée un projet, par exemple « rdp-prospection ». Google Analytics n'est pas nécessaire.</li>
+    <li>Dans le menu, trouve <b>Realtime Database</b> (pas Firestore), puis <b>Créer une base de données</b>. Choisis le <b>mode verrouillé</b>.</li>
+    <li>Onglet <b>Règles</b>: efface tout, colle ces règles, puis <b>Publier</b>.<pre>${h(RULES)}</pre><button class="sm" data-act="copyrules">${ic('copy', 's')} Copier les règles</button></li>
+    <li>Onglet <b>Données</b>: copie l'adresse de la base (https://…) et colle-la ici.<input id="t_url" placeholder="https://…firebaseio.com" inputmode="url" autocapitalize="off" autocomplete="off"></li></ol>
+    <div class="btns"><button class="primary block" data-act="teamcreate">Créer mon espace partagé</button></div></div></div>`;
+}
+
 /* ---------- rendu ---------- */
 function paintStatus() {
   const n = S.prospects.filter((p) => p.status === 'nouveau').length;
   const sub = $('sub'); if (sub && S.agents.length) sub.textContent = activeAgent().name + ' · Drummondville';
-  $('status').innerHTML = RUN.active ? '<span class="pill live"><span class="dot"></span>En cours</span>' : `<span class="pill">🎯 ${n}</span>`;
+  $('status').innerHTML = RUN.active ? '<span class="pill live"><span class="dot"></span>En cours</span>' : `${S.sync ? `<a class="pill" href="#equipe" aria-label="Espace partagé">${{ ok: '🟢', sync: '🟡', ko: '🔴', off: '⚪' }[NET.state]} Partagé</a> ` : ''}<span class="pill">🎯 ${n}</span>`;
 }
 function paintRun() {
   const b = $('runbox');
@@ -1303,9 +1596,13 @@ function paintRun() {
   paintStatus();
 }
 function render() {
+  if (location.hash.startsWith('#join=')) {
+    const t = location.hash; history.replaceState(null, '', '#todo');
+    setTimeout(() => joinTeam(t).catch((e) => toast(e.message, 5000)).then(render), 50);
+  }
   const hash = location.hash.replace('#', '') || 'todo';
   const tabs = [['todo', 'home', "Aujourd'hui"], ['tous', 'users', 'Prospects'], ['ajouter', 'plus', ''], ['reglages', 'sliders', 'Réglages']];
-  const act = hash.startsWith('p-') ? 'tous' : hash === 'agents' || hash === 'ia' ? 'reglages' : hash;
+  const act = hash.startsWith('p-') ? 'tous' : ['agents', 'ia', 'equipe'].includes(hash) ? 'reglages' : hash;
   $('tabs').innerHTML = tabs.map(([k, i, l]) => (k === 'ajouter'
     ? `<a class="fab ${act === k ? 'on' : ''}" href="#ajouter" aria-label="Ajouter">${ic(i)}</a>`
     : `<a class="${act === k ? 'on' : ''}" href="#${k}">${ic(i)}<span>${l}</span></a>`)).join('');
@@ -1315,12 +1612,15 @@ function render() {
   else if (hash === 'reglages') html = viewSettings();
   else if (hash === 'agents') html = viewAgents();
   else if (hash === 'ia') html = viewAi();
+  else if (hash === 'equipe') html = viewTeam();
   else if (hash === 'tous') html = viewList();
   else html = viewToday();
   $('app').innerHTML = html;
   paintRun(); paintStatus();
   if ($('foot')) $('foot').textContent = `RDP AI · version ${APP_VERSION} · mise à jour le ${new Date(APP_DATE + 'T12:00:00').toLocaleDateString('fr-CA', { dateStyle: 'long' })}`;
 }
+window.addEventListener('online', () => { if (S.sync) startSync(); });
+document.addEventListener('visibilitychange', () => { if (S.sync && document.visibilityState === 'visible' && (!NET.es || NET.es.readyState === 2 || Date.now() - NET.last > 45000)) startSync(); });
 window.addEventListener('hashchange', () => { render(); window.scrollTo(0, 0); });
 
 /* ---------- événements ---------- */
@@ -1349,12 +1649,12 @@ document.addEventListener('change', async (e) => {
     setSocial(p, k, u, 'moi'); save(); render(); toast(u ? 'Page enregistrée ✓' : 'Page retirée'); return;
   }
   if (e.target.id === 'p_agent') { swapAgent(curP(), e.target.value); return; }
-  if ((e.target.id !== 'imp' && e.target.id !== 'mrg') || !e.target.files[0]) return;
+  if (e.target.id !== 'imp' || !e.target.files[0]) return;
   try {
     const data = JSON.parse(await e.target.files[0].text());
     if (!Array.isArray(data.prospects)) throw new Error('fichier invalide');
-    if (e.target.id === 'imp') { const old = S; S = normalize(data); S.ai = old.ai; if (!S.settings.geminiKey) S.settings.geminiKey = old.settings.geminiKey; for (const k of Object.keys(old.settings.keys)) S.settings.keys[k] = S.settings.keys[k] || old.settings.keys[k]; migrate(); save(); toast('Sauvegarde restaurée ✓'); }
-    else { const r = mergeData(data); migrate(); save(); toast(`Fusion: ${r.added} nouveau(x), ${r.upd} mis à jour`, 5000); }
+    if (!S.sync) { const old = S; S = normalize(data); S.ai = old.ai; S.sync = null; if (!S.settings.geminiKey) S.settings.geminiKey = old.settings.geminiKey; for (const k of Object.keys(old.settings.keys)) S.settings.keys[k] = S.settings.keys[k] || old.settings.keys[k]; migrate(); save(); toast('Sauvegarde restaurée ✓'); }
+    else { const r = mergeData(data); migrate(); save(); toast(`Ajouté à l'espace partagé: ${r.added} nouveau(x), ${r.upd} mis à jour`, 5000); }
     render();
   } catch (err) { toast('Import impossible: ' + err.message); }
 });
@@ -1395,7 +1695,7 @@ document.addEventListener('click', async (e) => {
       if (p.status === 'contacté') toast('Bravo, un de plus ✓');
       save(); render(); break;
     case 'delete':
-      if (p && confirm('Supprimer ce prospect?')) { S.prospects = S.prospects.filter((x) => x !== p); save(); location.hash = '#todo'; } break;
+      if (p && confirm('Supprimer ce prospect?' + (S.sync ? ' Il sera retiré pour toute l\'équipe.' : ''))) { dropRemote('p', pid(p), p.osm); if (S.sync) S.sync.tomb[pid(p)] = p.osm; S.prospects = S.prospects.filter((x) => x !== p); save(); location.hash = '#todo'; } break;
     case 'tpl':
       if (p && (!p.drafts?.edited || confirm('Remplacer tes modifications par le modèle?'))) { p.drafts = localDrafts(p); save(); render(); toast('Modèle appliqué'); } break;
     case 'findnew': await busy('Recherche des nouvelles entreprises', findNew); break;
@@ -1418,11 +1718,27 @@ document.addEventListener('click', async (e) => {
     }
     case 'add': {
       const name = val('a_name').trim(); if (!name) { toast('Le nom est requis'); break; }
-      const np = newProspect({ osm: 'man:' + Date.now(), name, category: val('a_cat').trim(), phone: val('a_tel').trim(), website: webUrl(val('a_web')),
+      const np = newProspect({ osm: 'man:' + Date.now() + uid('_'), name, category: val('a_cat').trim(), phone: val('a_tel').trim(), website: webUrl(val('a_web')),
         facebook: fbUrl(val('a_fb')), instagram: igUrl(val('a_ig')), email: val('a_mail').trim(), address: '', notes: val('a_nt').trim() });
       S.prospects.push(np); S.seen[np.osm] = 1; save(); location.hash = '#p-' + np.n; toast('Prospect ajouté ✓');
       break;
     }
+    case 'copyrules': case 'teamcopy': {
+      const t = act === 'copyrules' ? RULES : joinLink();
+      try { await navigator.clipboard.writeText(t); toast('Copié ✓'); } catch (err) { prompt('Copie ce texte:', t); }
+      break;
+    }
+    case 'teamshare':
+      if (navigator.share) navigator.share({ title: 'RDP AI', text: 'Rejoins l\'espace de prospection Studio RDP:', url: joinLink() }).catch(() => {});
+      else { try { await navigator.clipboard.writeText(joinLink()); toast('Lien copié ✓'); } catch (err) { prompt('Copie ce lien:', joinLink()); } }
+      break;
+    case 'teamcreate': case 'teamjoin':
+      b.disabled = true;
+      try { if (act === 'teamcreate') { await createTeam(val('t_url')); toast('Espace partagé créé ✓', 4000); } else await joinTeam(val('t_join')); if (S.sync) render(); } catch (err) { toast(err.message, 6000); }
+      b.disabled = false; break;
+    case 'teamleave':
+      if (!confirm('Déconnecter cet appareil? Il garde une copie des données, mais ne recevra plus les changements.')) break;
+      stopSync(); S.sync = null; save(); render(); break;
     case 'testprov': {
       const v = b.dataset.v, k = val('k_' + v).trim();
       if (k !== keyOf(v)) for (const o of ['cool', 'use', 'lim']) for (const id of Object.keys(S.ai[o])) if (id.startsWith(v + '|')) delete S.ai[o][id];
@@ -1454,7 +1770,7 @@ document.addEventListener('click', async (e) => {
       save(); toast('Réglages enregistrés ✓'); break;
     }
     case 'export': {
-      const blob = new Blob([JSON.stringify({ ...S, ai: undefined, settings: { ...S.settings, geminiKey: '', keys: {} } }, null, 1)], { type: 'application/json' });
+      const blob = new Blob([JSON.stringify({ ...S, ai: undefined, sync: undefined, settings: { ...S.settings, geminiKey: '', keys: {} } }, null, 1)], { type: 'application/json' });
       const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'prospection-' + new Date().toISOString().slice(0, 10) + '.json'; a.click();
       break;
     }
@@ -1477,6 +1793,7 @@ document.addEventListener('click', async (e) => {
     case 'setagent': S.activeAgent = b.dataset.id; save(); render(); toast('Prospecteur actif: ' + activeAgent().name); break;
     case 'delagent': {
       if (S.agents.length < 2 || !confirm('Supprimer ce prospecteur? Ses prospects seront réassignés au premier de la liste.')) break;
+      dropRemote('a', b.dataset.id);
       S.agents = S.agents.filter((q) => q.id !== b.dataset.id);
       if (S.activeAgent === b.dataset.id) S.activeAgent = S.agents[0].id;
       S.prospects.forEach((p) => { if (p.agentId === b.dataset.id) p.agentId = S.agents[0].id; });
@@ -1490,19 +1807,21 @@ document.addEventListener('click', async (e) => {
     case 'resetsearch': {
       const kept = $('r_keep')?.checked ? S.prospects.filter((x) => x.status !== 'nouveau') : [];
       const gone = S.prospects.length - kept.length;
-      if (!confirm(`Supprimer ${gone} prospect(s) et recommencer les recherches du début?\nConseil: exporte d'abord une sauvegarde.`)) break;
+      if (!confirm(`Supprimer ${gone} prospect(s) et recommencer les recherches du début${S.sync ? ', pour toute l\'équipe' : ''}?\nConseil: exporte d'abord une sauvegarde.`)) break;
+      if (S.sync) { S.prospects.filter((x) => !kept.includes(x)).forEach((x) => dropRemote('p', pid(x))); Object.keys(S.sync.tomb).forEach((k) => { S.sync.q['d/' + k] = null; }); S.sync.tomb = {}; }
       S.prospects = kept; S.seen = {}; kept.forEach((x) => { S.seen[x.osm] = 1; });
       S.comboIdx = 0; S.lastRun = null; save();
       RUN.log = []; toast('Recherches remises à zéro ✓'); location.hash = '#todo'; render(); break;
     }
     case 'resetall': {
-      if (!confirm('Tout effacer: prospects, réglages et clés d\'IA?')) break;
+      if (!confirm('Tout effacer sur cet appareil: prospects, réglages et clés d\'IA?' + (S.sync ? ' L\'espace partagé de l\'équipe n\'est pas touché.' : ''))) break;
       if (!confirm('Dernière confirmation: cette action est définitive.')) break;
-      S = defaults(); migrate(); RUN.log = []; save(); toast('Tout a été effacé'); location.hash = '#todo'; render(); break;
+      stopSync(); S = defaults(); migrate(); RUN.log = []; save(); toast('Tout a été effacé'); location.hash = '#todo'; render(); break;
     }
     default: break;
   }
 });
 
-if (typeof window !== 'undefined') window.PN = { askAi, routes, useOf, rid, nextMidnight, parseDur, whenTxt, testProv, provState, igHandle, igUrl, fbUrl, igDmUrl, looksLike, linksFrom, classifyNew, newOsmQuery, newFromOsm, newFromWeb, findNew, deepContacts, deepBatch, get S() { return S; }, mergeData, swapAgent, buildSig, agentLabel, activeAgent, agentOf, migrate, runBatch, busy, extractJson, overpassQuery, fromOsm, cleanResult, pickDefault, messengerUrl, localDrafts, heuristicScore, hookFor, writeMessages, analyzeProspect, modelChain, newProspect, RUN, render };
+if (typeof window !== 'undefined') window.PN = { NET, pid, applyMsg, pushSync, startSync, stopSync, createTeam, joinTeam, joinLink, parseJoin, dbUrl, entities, onNet, askAi, routes, useOf, rid, nextMidnight, parseDur, whenTxt, testProv, provState, igHandle, igUrl, fbUrl, igDmUrl, looksLike, linksFrom, classifyNew, newOsmQuery, newFromOsm, newFromWeb, findNew, deepContacts, deepBatch, get S() { return S; }, mergeData, swapAgent, buildSig, agentLabel, activeAgent, agentOf, migrate, runBatch, busy, extractJson, overpassQuery, fromOsm, cleanResult, pickDefault, messengerUrl, localDrafts, heuristicScore, hookFor, writeMessages, analyzeProspect, modelChain, newProspect, RUN, render };
 render();
+startSync();
