@@ -49,22 +49,24 @@ function defaults() {
       includeNoContact: false, tone: 'chaleureux',
       areas: ['Drummondville'], groups: Object.keys(GROUPS), exclude: EXCLUDE, vouvoiement: true,
       profile: {
-        business_name: 'La Maison RDP', website: 'https://www.lamaisonrdp.com',
+        business_name: 'Studio RDP', website: 'https://www.lamaisonrdp.com',
         pitch: "On fait du montage vidéo, des Reels et du contenu web pour les entreprises d'ici.",
         services: 'Enregistrement (studio audio), montage vidéo, création de Reels et contenu web pour les entreprises et créateurs de Drummondville.',
         offer: "Offre d'entrée: un premier Reel ou une capsule vidéo à prix d'essai (à ajuster).",
         tone: 'Chaleureux, direct, humain, québécois naturel. Pas de jargon marketing.',
-        signature: 'Prénom Nom\nLa Maison RDP\n819 000-0000\nwww.lamaisonrdp.com',
       },
     },
-    prospects: [], seen: {}, comboIdx: 0, nextN: 1, lastRun: null,
+    prospects: [], seen: {}, comboIdx: 0, nextN: 1, lastRun: null, agents: [], activeAgent: '',
   };
+}
+function normalize(s) {
+  const d = defaults();
+  return { ...d, ...s, settings: { ...d.settings, ...(s.settings || {}), profile: { ...d.settings.profile, ...((s.settings || {}).profile || {}) } } };
 }
 function loadState() {
   let s = {};
   try { s = JSON.parse(localStorage.getItem(KEY) || '{}'); } catch (e) { /* ignore */ }
-  const d = defaults();
-  return { ...d, ...s, settings: { ...d.settings, ...(s.settings || {}), profile: { ...d.settings.profile, ...((s.settings || {}).profile || {}) } } };
+  return normalize(s);
 }
 let S = loadState();
 function save() {
@@ -200,11 +202,19 @@ function heuristicScore(p) {
   if (!p.website) s += 6;
   return Math.max(20, Math.min(78, s));
 }
-function localDrafts(p, cfg = S.settings) {
+const DEFAULT_AGENT = { name: 'Alexandre Laforce', role: 'Studio RDP', email: 'info@lamaisonrdp.com', phone: '', website: 'www.lamaisonrdp.com' };
+const LEGACY_SIG = 'Prénom Nom\nLa Maison RDP\n819 000-0000\nwww.lamaisonrdp.com';
+function uid(pfx) { return pfx + Date.now().toString(36) + Math.random().toString(36).slice(2, 6); }
+function buildSig(a) { return [a.name, a.role, a.phone, a.email, a.website].map((x) => String(x || '').trim()).filter(Boolean).join('\n'); }
+function agentLabel(a) { return a.role ? `${a.name} ${/^[aeiouyhéèêàâîôû]/i.test(a.role) ? "d'" : 'de '}${a.role}` : a.name; }
+function activeAgent() { return S.agents.find((a) => a.id === S.activeAgent) || S.agents[0]; }
+function agentOf(p) { return S.agents.find((a) => a.id === p.agentId) || activeAgent(); }
+function localDrafts(p, cfg = S.settings, agent = agentOf(p)) {
   const pf = cfg.profile, v = cfg.vouvoiement;
   const T = (a, b) => (v ? a : b);
   const hk = hookFor(p).hook.replace(/vous|votre|vos/g, (m) => (v ? m : { vous: 'te', votre: 'ton', vos: 'tes' }[m]));
-  const intro = `Je suis de ${pf.business_name}, ici à Drummondville. ${pf.pitch}`.trim();
+  const who = agentLabel(agent);
+  const intro = `Je suis ${who}, ici à Drummondville. ${pf.pitch}`.trim();
   const email_body = `Bonjour,
 
 ${intro}
@@ -213,11 +223,11 @@ En découvrant ${p.name}, je me suis dit qu'${hk} pourrait vraiment ${T('vous d�
 
 ${T('Seriez-vous ouvert', 'Serais-tu ouvert')} à en discuter 10 minutes cette semaine? ${T('Je peux aussi vous envoyer', "Je peux aussi t'envoyer")} un petit exemple avant.
 
-${pf.signature}
+${agent.signature}
 
 ${T('Si ce n\'est pas pertinent, répondez simplement « non merci » et je ne vous écrirai plus.', 'Si ce n\'est pas pertinent, réponds simplement « non merci » et je ne t\'écrirai plus.')}`;
-  const dm = `Bonjour! Je suis de ${pf.business_name}, ici à Drummondville. J'ai découvert ${p.name} et je pense qu'${hk} pourrait ${T('vous', 'te')} faire beaucoup de bien. ${T('Ça vous dirait que je vous envoie', "Ça te dirait que je t'envoie")} un petit exemple?`;
-  const call_script = `1. « Bonjour, ici [ton prénom] de ${pf.business_name}, à Drummondville. ${T('Je vous dérange 30 secondes?', 'Je te dérange 30 secondes?')} »
+  const dm = `Bonjour! Je suis ${who}, ici à Drummondville. J'ai découvert ${p.name} et je pense qu'${hk} pourrait ${T('vous', 'te')} faire beaucoup de bien. ${T('Ça vous dirait que je vous envoie', "Ça te dirait que je t'envoie")} un petit exemple?`;
+  const call_script = `1. « Bonjour, ici ${who}, à Drummondville. ${T('Je vous dérange 30 secondes?', 'Je te dérange 30 secondes?')} »
 2. « J'ai découvert ${p.name} et je pensais à ${hk}. »
 3. « ${T('Ça vous intéresserait que je vous envoie', "Ça t'intéresserait que je t'envoie")} un exemple par courriel ou Messenger? »
 4. Si non: « Aucun problème, bonne journée! » — Si oui: noter son courriel et mettre le prospect à « contacté ».`;
@@ -225,18 +235,89 @@ ${T('Si ce n\'est pas pertinent, répondez simplement « non merci » et je ne v
 }
 function newProspect(base) {
   const p = {
-    n: S.nextN++, status: 'nouveau', score: 0, ai: false, attempts: 0, analysis: null, drafts: null,
+    n: S.nextN++, agentId: activeAgent().id, status: 'nouveau', score: 0, ai: false, attempts: 0, analysis: null, drafts: null,
     notes: '', created: new Date().toISOString(), contactedAt: null, emailGuess: false, ...base,
   };
   p.drafts = localDrafts(p);
   p.score = heuristicScore(p);
   return p;
 }
-// Anciennes données: ajoute les messages « modèle » et le champ ai
-S.prospects.forEach((p) => {
-  if (p.ai === undefined) p.ai = !!p.analyzed;
-  if (!p.drafts) { p.drafts = localDrafts(p); if (!p.ai) p.score = heuristicScore(p); }
-});
+// Migration: prospecteur par défaut, « Studio RDP », messages modèle pour les anciennes données
+function migrate() {
+  const pf = S.settings.profile;
+  if (pf.business_name === 'La Maison RDP') pf.business_name = 'Studio RDP';
+  let oldSigs = [];
+  if (!S.agents || !S.agents.length) {
+    const legacy = String(pf.signature || '').trim();
+    const a = { id: uid('a_'), ...DEFAULT_AGENT };
+    a.signature = legacy && !/Prénom Nom/.test(legacy) ? legacy.replace(/La Maison RDP/g, 'Studio RDP') : buildSig(a);
+    S.agents = [a]; S.activeAgent = a.id;
+    oldSigs = [LEGACY_SIG, legacy].filter(Boolean);
+  }
+  if (!S.agents.some((x) => x.id === S.activeAgent)) S.activeAgent = S.agents[0].id;
+  const first = S.agents[0].id;
+  S.prospects.forEach((p) => {
+    if (!p.agentId) p.agentId = first;
+    if (p.ai === undefined) p.ai = !!p.analyzed;
+    if (!p.drafts) { p.drafts = localDrafts(p); if (!p.ai) p.score = heuristicScore(p); return; }
+    if (oldSigs.length) {
+      if (p.drafts.source === 'modele' && !p.drafts.edited) { p.drafts = localDrafts(p); return; }
+      for (const sg of oldSigs) if (p.drafts.email_body && p.drafts.email_body.includes(sg)) p.drafts.email_body = p.drafts.email_body.replace(sg, agentOf(p).signature);
+    }
+    ['email_subject', 'email_body', 'dm', 'call_script'].forEach((k) => { if (p.drafts[k]) p.drafts[k] = p.drafts[k].replace(/La Maison RDP/g, 'Studio RDP'); });
+  });
+}
+migrate();
+save();
+
+const RANK = { nouveau: 0, rejeté: 1, contacté: 2, répondu: 3, client: 4 };
+const nameKey = (p) => String(p.name || '').toLowerCase().replace(/[^a-z0-9]/g, '') + '|' + String(p.phone || '').replace(/\D/g, '');
+/* Fusionne un fichier exporté par un autre prospecteur: ajoute ses nouveaux prospects et
+   garde, pour les doublons, le statut le plus avancé (donc « déjà contacté » l'emporte). */
+function mergeData(raw) {
+  const d = normalize(raw), idMap = {};
+  for (const a of d.agents || []) {
+    const same = S.agents.find((x) => x.id === a.id)
+      || S.agents.find((x) => x.name.trim().toLowerCase() === a.name.trim().toLowerCase() && (x.email || '').toLowerCase() === (a.email || '').toLowerCase());
+    if (same) idMap[a.id] = same.id; else { S.agents.push({ ...a }); idMap[a.id] = a.id; }
+  }
+  const byOsm = new Map(S.prospects.map((p) => [p.osm, p])), byKey = new Map(S.prospects.map((p) => [nameKey(p), p]));
+  let added = 0, upd = 0;
+  for (const ip of d.prospects) {
+    const aid = idMap[ip.agentId] || ip.agentId;
+    const lp = byOsm.get(ip.osm) || byKey.get(nameKey(ip));
+    if (!lp) {
+      const np = { ...ip, n: S.nextN++, agentId: aid };
+      S.prospects.push(np); byOsm.set(np.osm, np); byKey.set(nameKey(np), np); S.seen[np.osm] = 1; added++;
+    } else if ((RANK[ip.status] || 0) > (RANK[lp.status] || 0)) {
+      Object.assign(lp, { status: ip.status, contactedAt: ip.contactedAt || lp.contactedAt, contactedBy: ip.contactedBy || lp.contactedBy, agentId: aid || lp.agentId });
+      if (ip.notes && ip.notes !== lp.notes) lp.notes = [lp.notes, ip.notes].filter(Boolean).join('\n— ');
+      upd++;
+    }
+  }
+  Object.keys(d.seen || {}).forEach((k) => { S.seen[k] = 1; });
+  return { added, upd };
+}
+function swapAgent(p, id) {
+  const oldA = agentOf(p), nw = S.agents.find((x) => x.id === id);
+  if (!p || !nw || nw.id === oldA.id) return;
+  p.agentId = id;
+  const dr = p.drafts;
+  if (dr && dr.source === 'modele' && !dr.edited) p.drafts = localDrafts(p);
+  else if (dr && dr.email_body && dr.email_body.includes(oldA.signature)) dr.email_body = dr.email_body.replace(oldA.signature, nw.signature);
+  else toast('Pense à changer la signature dans le courriel', 3500);
+  save(); render();
+}
+function refreshAgentDrafts(a, oldSig) {
+  let n = 0;
+  S.prospects.filter((p) => p.agentId === a.id && p.status === 'nouveau').forEach((p) => {
+    const dr = p.drafts;
+    if (!dr) return;
+    if (dr.source === 'modele' && !dr.edited) { p.drafts = localDrafts(p); n++; }
+    else if (oldSig && dr.email_body && dr.email_body.includes(oldSig)) { dr.email_body = dr.email_body.replace(oldSig, a.signature); n++; }
+  });
+  return n;
+}
 
 async function discover(n) {
   const cfg = S.settings;
@@ -289,7 +370,7 @@ const MSG_SHAPE = `{
   "script_appel": "3 à 5 lignes pour un appel",
   "angle": "l'idée concrète retenue, en 1 phrase"
 }`;
-function rulesBlock(cfg) {
+function rulesBlock(cfg, agent) {
   const p = cfg.profile;
   const adresse = cfg.vouvoiement ? 'vouvoie (vous)' : 'tutoie (tu)';
   return `CE QU'ON VEND
@@ -299,21 +380,21 @@ Offre / angle commercial: ${p.offer}
 Site: ${p.website}
 
 RÈGLES D'ÉCRITURE
-- Les messages sont écrits par le propriétaire de ${p.business_name} (« je »), en français québécois naturel, style: ${p.tone}. Tu ${adresse} le destinataire.
+- Les messages sont écrits par ${agentLabel(agent)} (« je »), en français québécois naturel, style: ${p.tone}. Tu ${adresse} le destinataire.
 - N'invente JAMAIS un fait. Interdit d'écrire « j'ai vu votre dernière vidéo » ou de citer un produit, un événement ou un prix que tu n'as pas vérifié. Reste concret mais honnête: décris une IDÉE de vidéo adaptée à CE type de commerce, pas un constat inventé.
 - Courriel: 90 à 140 mots, objet court et non vendeur. DM: 35 à 60 mots. Pas de « j'espère que ce message vous trouve bien », pas de flatterie générique, pas de jargon, pas de promesses chiffrées, pas de prix sauf si l'offre ci-dessus en mentionne un.
 - Chaque message contient UNE idée concrète adaptée à CE commerce (en citant son nom) et UN seul appel à l'action léger (en discuter 10 minutes, envoyer un exemple, passer les voir).
 - Le courriel se termine par la signature suivante, puis cette ligne: « Si ce n'est pas pertinent, répondez simplement « non merci » et je ne vous écrirai plus. »
 Signature:
-${p.signature}`;
+${agent.signature}`;
 }
-function buildSystem(cfg, web) {
+function buildSystem(cfg, web, agent) {
   return `Tu es l'assistant de prospection de ${cfg.profile.business_name}, à Drummondville (Québec).
 
 TA TÂCHE
-On te donne les données d'une entreprise locale. Tu évalues si elle est un bon prospect pour nos services vidéo/audio/contenu, puis tu rédiges les messages d'approche que le propriétaire enverra LUI-MÊME à la main.
+On te donne les données d'une entreprise locale. Tu évalues si elle est un bon prospect pour nos services vidéo/audio/contenu, puis tu rédiges les messages d'approche que ${agent.name} enverra personnellement, à la main.
 
-${rulesBlock(cfg)}
+${rulesBlock(cfg, agent)}
 - ${web ? "Consulte le site web fourni (et cherche sur le web) pour repérer courriels affichés, liens Facebook/Instagram, présence de vidéo, activité récente. Si tu n'arrives pas à le consulter, écris-le dans \"limites\"." : "Tu n'as PAS accès au web: base-toi uniquement sur les données fournies, et écris dans \"limites\" ce que tu n'as pas pu vérifier."}
 - "courriels_trouves": uniquement des adresses réellement vues. Sinon liste vide.
 - Score 0-100: 80+ = excellent fit (secteur visuel, peu ou pas de vidéo, entreprise active, facile à joindre); 50-79 = correct; moins de 50 = faible.
@@ -321,11 +402,11 @@ ${rulesBlock(cfg)}
 - Réponds avec UN SEUL objet JSON valide, sans texte avant ou après, de cette forme:
 ${JSON_SHAPE}`;
 }
-function buildMsgSystem(cfg, opts) {
+function buildMsgSystem(cfg, opts, agent) {
   const tone = TONES[opts.tone] || TONES.chaleureux;
-  return `Tu rédiges des messages d'approche personnalisés pour ${cfg.profile.business_name}, à Drummondville (Québec). Le propriétaire les enverra lui-même à la main.
+  return `Tu rédiges des messages d'approche personnalisés pour ${cfg.profile.business_name}, à Drummondville (Québec). ${agent.name} les enverra lui-même à la main.
 
-${rulesBlock(cfg)}
+${rulesBlock(cfg, agent)}
 - Ton demandé pour CE message: ${tone}.
 ${opts.instruction ? `- Consigne spéciale du propriétaire (prioritaire): ${opts.instruction}\n` : ''}- Réponds avec UN SEUL objet JSON valide, sans texte avant ou après, de cette forme:
 ${MSG_SHAPE}`;
@@ -450,7 +531,7 @@ function cleanResult(r) {
 }
 async function analyzeProspect(p) {
   const web = !!S.settings.useTools;
-  const r = cleanResult(await geminiJson(buildSystem(S.settings, web), buildUser(p), web));
+  const r = cleanResult(await geminiJson(buildSystem(S.settings, web, agentOf(p)), buildUser(p), web));
   Object.assign(p, { score: r.score, analysis: r.analysis, ai: true, analyzedAt: new Date().toISOString() });
   const usable = r.drafts.email_body && r.drafts.dm;
   if (usable && !p.drafts?.edited) p.drafts = { ...r.drafts, source: 'ia', at: new Date().toISOString() };
@@ -461,7 +542,7 @@ async function analyzeProspect(p) {
 /* Écrit (ou réécrit) les messages d'approche d'un prospect avec l'IA.
    opts: { tone, instruction, web, kinds: 'tous'|'courriel'|'dm'|'appel' } */
 async function writeMessages(p, opts = {}) {
-  const raw = await geminiJson(buildMsgSystem(S.settings, opts), buildUser(p), !!opts.web);
+  const raw = await geminiJson(buildMsgSystem(S.settings, opts, agentOf(p)), buildUser(p), !!opts.web);
   const m = raw.courriel || {};
   const kinds = opts.kinds || 'tous';
   const d = { ...(p.drafts || localDrafts(p)) };
@@ -554,7 +635,7 @@ function pcard(p) {
   const idea = p.analysis?.resume || 'Idée: ' + hookFor(p).hook;
   return `<a class="pc" href="#p-${p.n}"><div class="pcard">${avatar(p)}
     <div class="grow"><div class="nm">${h(p.name)}</div>
-    <div class="mut">${h(p.category || 'Commerce')}${p.address ? ' · ' + h(shortAddr(p.address)) : ''}${p.status !== 'nouveau' ? ' · ' + h(p.status) : ''}</div>
+    <div class="mut">${h(p.category || 'Commerce')}${p.address ? ' · ' + h(shortAddr(p.address)) : ''}${p.status !== 'nouveau' ? ' · ' + h(p.status) : ''}${S.agents.length > 1 ? ' · 👤 ' + h(agentOf(p).name) : ''}</div>
     <div class="rs">${h(idea)}</div>
     <div class="chan">${p.email ? ic('mail') : ''}${p.facebook ? ic('msg') : ''}${p.instagram ? ic('insta') : ''}${p.phone ? ic('phone') : ''}${p.website ? ic('globe') : ''}</div></div>
     ${ring(p)}</div></a>`;
@@ -569,7 +650,7 @@ function viewToday() {
   const hello = hr < 5 ? 'Bonne nuit 🌙' : hr < 12 ? 'Bonjour ☀️' : hr < 18 ? 'Bon après-midi 👋' : 'Bonsoir 🌆';
   const steps = [
     [!!s.geminiKey, 'Ajouter ta clé Gemini gratuite', '#reglages'],
-    [!/Prénom Nom/.test(s.profile.signature), 'Mettre ton nom et ton numéro dans la signature', '#reglages'],
+    [!!activeAgent().phone, 'Ajouter ton numéro de téléphone dans ton profil de prospecteur', '#agents'],
     [!!S.lastRun, 'Lancer ta première recherche', null],
   ];
   const setup = steps.every((x) => x[0]) ? '' : `<div class="card"><h2>Pour bien démarrer</h2><ul class="todo">${steps.map((x) =>
@@ -577,6 +658,7 @@ function viewToday() {
   const last = S.lastRun ? `Dernière recherche: ${h(new Date(S.lastRun.at).toLocaleString('fr-CA', { dateStyle: 'medium', timeStyle: 'short' }))} · ${S.lastRun.found} nouveau(x)` : 'Aucune recherche pour l\'instant';
   const best = ready.sort((a, b) => b.score - a.score || b.n - a.n).slice(0, 8);
   return `<div class="view">
+  <img class="banner" src="banner.png" alt="RDP AI — Prospection automatisée">
   <div class="card hero"><div class="row sb"><div><div class="mut tx2">${hello}</div><h1>${ready.length} prospect${ready.length > 1 ? 's' : ''} à contacter</h1>
     <div class="mut">Objectif du jour: ${doneToday} / ${goal} contactés</div></div>
     <div class="ring lg hi" style="--p:${Math.min(100, Math.round(doneToday / goal * 100))}"><span>${doneToday}</span></div></div>
@@ -585,6 +667,9 @@ function viewToday() {
   ${setup}
   <div class="card"><div class="row sb"><div><h2>Trouver de nouveaux clients</h2><div class="mut">${last}</div></div>
     <div class="stepper"><button data-act="step" data-d="-5" aria-label="Moins">−</button><b id="runN">${s.perRun}</b><button data-act="step" data-d="5" aria-label="Plus">+</button></div></div>
+    <label for="agentSel" style="margin-top:14px">Prospecteur</label>
+    <div class="row"><select id="agentSel" class="grow">${S.agents.map((x) => `<option value="${x.id}" ${x.id === S.activeAgent ? 'selected' : ''}>${h(x.name)}</option>`).join('')}</select><a class="btn sm" href="#agents">Gérer</a></div>
+    <div class="mut" style="margin-top:4px">Ses coordonnées et sa signature sont utilisées dans les messages.</div>
     <div class="btns"><button class="primary block" data-act="run" ${RUN.active ? 'disabled' : ''}>${ic('zap')} Lancer la recherche</button></div>
     <div class="mut" style="margin-top:8px">Garde l'écran allumé pendant la recherche. Les messages sont prêts tout de suite; l'IA les personnalise ensuite.${c.attente ? ` ${c.attente} prospect(s) en attente de personnalisation IA.` : ''}</div></div>
   <div class="sec"><h2>Meilleures occasions</h2><a href="#tous" class="mut">Voir tout</a></div>
@@ -634,6 +719,7 @@ function viewDetail(n) {
     ${q(p.email, `<div class="mut" style="margin-top:10px">${ic('mail', 's')} ${h(p.email)}${p.emailGuess ? ' · trouvé par l\'IA, à vérifier' : ''}</div>`)}
     ${q(p.phone, `<div class="mut">${ic('phone', 's')} ${h(p.phone)}</div>`)}</div>
 
+  ${p.status !== 'nouveau' && p.contactedBy ? `<div class="warnbox">✅ Déjà ${h(p.status)} par <b>${h(p.contactedBy)}</b>${p.contactedAt ? ' le ' + h(new Date(p.contactedAt).toLocaleDateString('fr-CA', { dateStyle: 'medium' })) : ''}. Évite de le recontacter.</div>` : ''}
   <div class="card"><div class="row sb"><h2>${p.ai ? 'Analyse IA' : 'Idée d\'approche'}</h2>${p.ai ? '<span class="tag ai">✨ IA</span>' : '<span class="tag tpl">Estimation</span>'}</div>
     ${p.ai ? `<p>${h(a.resume)}</p>${a.besoins_video?.length ? `<ul>${a.besoins_video.map((b) => `<li>${h(b)}</li>`).join('')}</ul>` : ''}
       ${a.angle ? `<p><b>Angle:</b> ${h(a.angle)}</p>` : ''}${a.raison_score ? `<div class="mut">Score ${p.score}: ${h(a.raison_score)}</div>` : ''}${a.limites ? `<div class="mut">Limites: ${h(a.limites)}</div>` : ''}`
@@ -641,6 +727,7 @@ function viewDetail(n) {
       <div class="btns"><button class="primary" data-act="reanalyze" data-n="${p.n}" ${RUN.active || !hasKey ? 'disabled' : ''}>${ic('zap')} Analyser avec l'IA</button></div>`}</div>
 
   <div class="card"><div class="row sb"><h2>Messages d'approche</h2>${srcTag(p)}</div>
+    <div class="row sb" style="margin:2px 0 8px"><span class="mut">Au nom de</span><select id="p_agent" style="width:auto;max-width:68%">${S.agents.map((x) => `<option value="${x.id}" ${x.id === agentOf(p).id ? 'selected' : ''}>${h(x.name)}</option>`).join('')}</select></div>
     <div class="seg" id="seg"><button data-act="tab" data-t="email" class="${curTab === 'email' ? 'on' : ''}">Courriel</button><button data-act="tab" data-t="dm" class="${curTab === 'dm' ? 'on' : ''}">Messenger / Insta</button><button data-act="tab" data-t="call" class="${curTab === 'call' ? 'on' : ''}">Appel</button></div>
     <div class="panel ${curTab === 'email' ? 'on' : ''}" data-p="email"><input id="es" data-field="email_subject" placeholder="Objet" value="${h(d.email_subject)}">
       <textarea id="eb" data-field="email_body" data-count="c_eb" style="min-height:260px;margin-top:8px">${h(d.email_body)}</textarea><div class="counter" id="c_eb">${wc(d.email_body)} mots</div>
@@ -679,11 +766,32 @@ function viewAdd() {
   <label>Courriel</label><input id="a_mail" inputmode="email"><label>Notes</label><textarea id="a_nt" style="min-height:80px"></textarea>
   <div class="btns"><button class="primary block" data-act="add">${ic('plus')} Ajouter le prospect</button></div></div></div>`;
 }
+let openAgent = '';
+function viewAgents() {
+  const cnt = (x) => { const m = S.prospects.filter((p) => p.agentId === x.id); return `${m.length} prospect(s) · ${m.filter((p) => p.status !== 'nouveau').length} contacté(s) ou traité(s)`; };
+  return `<div class="view"><button class="back ghost sm" data-act="back" style="border:0;padding:4px 6px;min-height:32px">${ic('back', 's')} Retour</button>
+  <h1>Prospecteurs</h1>
+  <p class="mut">Choisis qui prospecte avant de lancer la recherche (écran Aujourd'hui). Chaque prospecteur a sa signature et ses coordonnées, utilisées dans les messages.</p>
+  ${S.agents.map((x) => `<details class="set" ${x.id === S.activeAgent || x.id === openAgent ? 'open' : ''}><summary><span class="n">${h(initials(x.name))}</span>${h(x.name)}${x.id === S.activeAgent ? '&nbsp;<span class="tag ok">Actif</span>' : ''}</summary><div class="in">
+    <label>Nom du prospecteur</label><input id="ag_name_${x.id}" value="${h(x.name)}">
+    <label>Entreprise ou titre (facultatif)</label><input id="ag_role_${x.id}" value="${h(x.role)}" placeholder="ex.: Studio RDP">
+    <div class="grid2"><div><label>Courriel</label><input id="ag_email_${x.id}" inputmode="email" value="${h(x.email)}"></div>
+    <div><label>Téléphone</label><input id="ag_phone_${x.id}" inputmode="tel" value="${h(x.phone)}" placeholder="819 000-0000"></div></div>
+    <label>Site web</label><input id="ag_web_${x.id}" value="${h(x.website)}">
+    <label>Signature</label><textarea id="ag_sig_${x.id}" style="min-height:120px">${h(x.signature)}</textarea>
+    <div class="btns"><button class="ghost sm" data-act="regensig" data-id="${x.id}">${ic('refresh', 's')} Régénérer depuis les champs</button></div>
+    <div class="mut">${cnt(x)}</div>
+    <div class="btns"><button class="primary" data-act="saveagent" data-id="${x.id}">${ic('check', 's')} Enregistrer</button>
+    ${x.id !== S.activeAgent ? `<button data-act="setagent" data-id="${x.id}">Utiliser ce prospecteur</button>` : ''}
+    ${S.agents.length > 1 ? `<button class="ghost danger" data-act="delagent" data-id="${x.id}">Supprimer</button>` : ''}</div></div></details>`).join('')}
+  <div class="btns"><button class="primary block" data-act="addagent">${ic('plus')} Ajouter un prospecteur</button></div></div>`;
+}
 function viewSettings() {
   const s = S.settings, p = s.profile;
   const ck = (id, v, label) => `<label class="ck"><input type="checkbox" id="${id}" ${v ? 'checked' : ''}><span>${label}</span></label>`;
   const sec = (n, title, body, open) => `<details class="set" ${open ? 'open' : ''}><summary><span class="n">${n}</span>${title}</summary><div class="in">${body}</div></details>`;
   return `<div class="view"><h1>Réglages</h1>
+  <div class="card row sb"><div><b>Prospecteurs</b><div class="mut">Signature et coordonnées de chaque agent</div></div><a class="btn" href="#agents">Gérer</a></div>
   ${sec(1, 'Clé Gemini (gratuite)', `<p class="mut">Va sur <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a>, connecte-toi avec Google, crée une clé et colle-la ici. Elle reste sur ton téléphone.</p>
     <input id="s_key" type="password" value="${h(s.geminiKey)}" placeholder="AIza…" autocomplete="off">
     <div class="btns"><button data-act="testkey">${ic('check', 's')} Tester la clé et charger les modèles</button></div>
@@ -694,12 +802,11 @@ function viewSettings() {
     <label>Ta phrase de présentation (utilisée dans les messages)</label><textarea id="p_pitch" style="min-height:70px">${h(p.pitch)}</textarea>
     <label>Services offerts</label><textarea id="p_services">${h(p.services)}</textarea>
     <label>Offre / angle commercial</label><textarea id="p_offer" style="min-height:80px">${h(p.offer)}</textarea>
-    <label>Style d'écriture</label><textarea id="p_tone" style="min-height:70px">${h(p.tone)}</textarea>
-    <label>Signature (ton nom, ton numéro)</label><textarea id="p_signature" style="min-height:100px">${h(p.signature)}</textarea>`, false)}
+    <label>Style d'écriture</label><textarea id="p_tone" style="min-height:70px">${h(p.tone)}</textarea>`, false)}
   ${sec(3, 'Messages', `<label for="s_tone">Ton par défaut</label><select id="s_tone">${Object.keys(TONES).map((k) => `<option value="${k}" ${s.tone === k ? 'selected' : ''}>${{ chaleureux: 'Chaleureux', direct: 'Direct', court: 'Très court', decontracte: 'Décontracté' }[k]}</option>`).join('')}</select>
     ${ck('s_vous', s.vouvoiement, 'Vouvoyer les prospects')}
     <label for="s_goal">Objectif quotidien (prospects à contacter)</label><input type="number" id="s_goal" value="${s.dailyGoal}" min="1" max="100" inputmode="numeric">
-    <div class="mut" style="margin-top:8px">Après avoir changé la signature ou le vouvoiement, ouvre un prospect et appuie sur « Modèle sans IA » ou « Tout réécrire ».</div>`, false)}
+    <div class="mut" style="margin-top:8px">Après avoir changé le vouvoiement, ouvre un prospect et appuie sur « Modèle sans IA » ou « Tout réécrire ».</div>`, false)}
   ${sec(4, 'Recherche', `<div class="grid2"><div><label>Prospects par lancement</label><input type="number" id="s_per" value="${s.perRun}" min="1" max="50" inputmode="numeric"></div>
     <div><label>Pause entre analyses (sec)</label><input type="number" id="s_delay" value="${s.delaySec}" min="12" max="60" inputmode="numeric"></div></div>
     <label>Villes (une par ligne, nom exact comme sur OpenStreetMap)</label><textarea id="s_areas" style="min-height:70px">${h(s.areas.join('\n'))}</textarea>
@@ -709,7 +816,10 @@ function viewSettings() {
   ${sec(5, 'Avancé', `${ck('s_tools', s.useTools, "Laisser l'IA consulter le site web et chercher sur le web pendant l'analyse (plus lent, utilise plus du quota gratuit)")}`, false)}
   <div class="btns"><button class="primary block" data-act="savesettings">${ic('check')} Enregistrer</button></div>
   ${sec(6, 'Sauvegarde et remise à zéro', `<p class="mut">Tes données sont dans ce navigateur. Exporte une copie de temps en temps.</p>
-    <div class="btns"><button data-act="export">Exporter</button><label class="btn" style="margin:0">Importer<input type="file" id="imp" accept=".json" hidden></label></div>
+    <div class="btns"><button data-act="export">Exporter</button><label class="btn" style="margin:0">Restaurer<input type="file" id="imp" accept=".json" hidden></label></div>
+    <h3 style="margin-top:20px">Travailler à plusieurs</h3>
+    <p class="mut">Chaque prospecteur exporte son fichier. « Fusionner » ajoute les prospects de l'autre et garde le statut le plus avancé: un commerce déjà contacté par quelqu'un d'autre sera marqué comme tel, pour éviter les doublons.</p>
+    <div class="btns"><label class="btn" style="margin:0">Fusionner un fichier<input type="file" id="mrg" accept=".json" hidden></label></div>
     <h3 style="margin-top:20px">Recommencer à zéro</h3>
     <p class="mut">Efface les prospects trouvés et repart de la première catégorie. Tes réglages et ta clé Gemini restent.</p>
     ${ck('r_keep', true, 'Garder les prospects déjà contactés, en réponse ou clients')}
@@ -720,6 +830,7 @@ function viewSettings() {
 /* ---------- rendu ---------- */
 function paintStatus() {
   const n = S.prospects.filter((p) => p.status === 'nouveau').length;
+  const sub = $('sub'); if (sub && S.agents.length) sub.textContent = activeAgent().name + ' · Drummondville';
   $('status').innerHTML = RUN.active ? '<span class="pill live"><span class="dot"></span>En cours</span>' : `<span class="pill">🎯 ${n}</span>`;
 }
 function paintRun() {
@@ -737,7 +848,7 @@ function paintRun() {
 function render() {
   const hash = location.hash.replace('#', '') || 'todo';
   const tabs = [['todo', 'home', "Aujourd'hui"], ['tous', 'users', 'Prospects'], ['ajouter', 'plus', ''], ['reglages', 'sliders', 'Réglages']];
-  const act = hash.startsWith('p-') ? 'tous' : hash;
+  const act = hash.startsWith('p-') ? 'tous' : hash === 'agents' ? 'reglages' : hash;
   $('tabs').innerHTML = tabs.map(([k, i, l]) => (k === 'ajouter'
     ? `<a class="fab ${act === k ? 'on' : ''}" href="#ajouter" aria-label="Ajouter">${ic(i)}</a>`
     : `<a class="${act === k ? 'on' : ''}" href="#${k}">${ic(i)}<span>${l}</span></a>`)).join('');
@@ -745,6 +856,7 @@ function render() {
   if (hash.startsWith('p-')) html = viewDetail(parseInt(hash.slice(2), 10));
   else if (hash === 'ajouter') html = viewAdd();
   else if (hash === 'reglages') html = viewSettings();
+  else if (hash === 'agents') html = viewAgents();
   else if (hash === 'tous') html = viewList();
   else html = viewToday();
   $('app').innerHTML = html;
@@ -770,11 +882,15 @@ document.addEventListener('input', (e) => {
 });
 document.addEventListener('change', async (e) => {
   if (e.target.id === 'sort') { curSort = e.target.value; $('plist').innerHTML = plistHtml(); return; }
-  if (e.target.id !== 'imp' || !e.target.files[0]) return;
+  if (e.target.id === 'agentSel') { S.activeAgent = e.target.value; save(); paintStatus(); toast('Prospecteur: ' + activeAgent().name); return; }
+  if (e.target.id === 'p_agent') { swapAgent(curP(), e.target.value); return; }
+  if ((e.target.id !== 'imp' && e.target.id !== 'mrg') || !e.target.files[0]) return;
   try {
     const data = JSON.parse(await e.target.files[0].text());
     if (!Array.isArray(data.prospects)) throw new Error('fichier invalide');
-    S = { ...defaults(), ...data }; save(); toast('Importé ✓'); render();
+    if (e.target.id === 'imp') { S = normalize(data); migrate(); save(); toast('Sauvegarde restaurée ✓'); }
+    else { const r = mergeData(data); migrate(); save(); toast(`Fusion: ${r.added} nouveau(x), ${r.upd} mis à jour`, 5000); }
+    render();
   } catch (err) { toast('Import impossible: ' + err.message); }
 });
 document.addEventListener('click', async (e) => {
@@ -808,7 +924,10 @@ document.addEventListener('click', async (e) => {
     case 'mail': if (p && p.email) location.href = mailtoFor(p); break;
     case 'status':
       if (!p) break;
-      p.status = b.dataset.s; if (p.status === 'contacté') { p.contactedAt = new Date().toISOString(); toast('Bravo, un de plus ✓'); }
+      p.status = b.dataset.s;
+      if (p.status === 'nouveau') { p.contactedAt = null; p.contactedBy = ''; }
+      else if (p.status !== 'rejeté' && !p.contactedBy) { p.contactedAt = p.contactedAt || new Date().toISOString(); p.contactedBy = agentOf(p).name; }
+      if (p.status === 'contacté') toast('Bravo, un de plus ✓');
       save(); render(); break;
     case 'delete':
       if (p && confirm('Supprimer ce prospect?')) { S.prospects = S.prospects.filter((x) => x !== p); save(); location.hash = '#todo'; } break;
@@ -852,6 +971,35 @@ document.addEventListener('click', async (e) => {
       const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'prospection-' + new Date().toISOString().slice(0, 10) + '.json'; a.click();
       break;
     }
+    case 'regensig': {
+      const id = b.dataset.id;
+      $('ag_sig_' + id).value = buildSig({ name: val('ag_name_' + id), role: val('ag_role_' + id), phone: val('ag_phone_' + id), email: val('ag_email_' + id), website: val('ag_web_' + id) });
+      break;
+    }
+    case 'saveagent': {
+      const x = S.agents.find((q) => q.id === b.dataset.id), id = b.dataset.id;
+      if (!x) break;
+      const oldSig = x.signature, oldAuto = buildSig(x);
+      Object.assign(x, { name: val('ag_name_' + id).trim() || x.name, role: val('ag_role_' + id).trim(), email: val('ag_email_' + id).trim(),
+        phone: val('ag_phone_' + id).trim(), website: val('ag_web_' + id).trim() });
+      const sigIn = val('ag_sig_' + id).trim();
+      x.signature = !sigIn || sigIn === oldAuto ? buildSig(x) : sigIn;
+      const n = refreshAgentDrafts(x, oldSig); save(); render();
+      toast(n ? `Enregistré ✓ (${n} message(s) mis à jour)` : 'Enregistré ✓'); break;
+    }
+    case 'setagent': S.activeAgent = b.dataset.id; save(); render(); toast('Prospecteur actif: ' + activeAgent().name); break;
+    case 'delagent': {
+      if (S.agents.length < 2 || !confirm('Supprimer ce prospecteur? Ses prospects seront réassignés au premier de la liste.')) break;
+      S.agents = S.agents.filter((q) => q.id !== b.dataset.id);
+      if (S.activeAgent === b.dataset.id) S.activeAgent = S.agents[0].id;
+      S.prospects.forEach((p) => { if (p.agentId === b.dataset.id) p.agentId = S.agents[0].id; });
+      save(); render(); break;
+    }
+    case 'addagent': {
+      const x = { id: uid('a_'), ...DEFAULT_AGENT, name: 'Nouveau prospecteur' };
+      x.signature = buildSig(x); S.agents.push(x); openAgent = x.id; save(); render(); toast('Prospecteur ajouté: modifie son nom et ses coordonnées');
+      setTimeout(() => $('ag_name_' + x.id)?.focus(), 50); break;
+    }
     case 'resetsearch': {
       const kept = $('r_keep')?.checked ? S.prospects.filter((x) => x.status !== 'nouveau') : [];
       const gone = S.prospects.length - kept.length;
@@ -863,11 +1011,11 @@ document.addEventListener('click', async (e) => {
     case 'resetall': {
       if (!confirm('Tout effacer: prospects, réglages et clé Gemini?')) break;
       if (!confirm('Dernière confirmation: cette action est définitive.')) break;
-      S = defaults(); RUN.log = []; save(); toast('Tout a été effacé'); location.hash = '#todo'; render(); break;
+      S = defaults(); migrate(); RUN.log = []; save(); toast('Tout a été effacé'); location.hash = '#todo'; render(); break;
     }
     default: break;
   }
 });
 
-if (typeof window !== 'undefined') window.PN = { get S() { return S; }, runBatch, busy, extractJson, overpassQuery, fromOsm, cleanResult, pickDefault, messengerUrl, localDrafts, heuristicScore, hookFor, writeMessages, analyzeProspect, modelChain, newProspect, RUN, render };
+if (typeof window !== 'undefined') window.PN = { get S() { return S; }, mergeData, swapAgent, buildSig, agentLabel, activeAgent, agentOf, migrate, runBatch, busy, extractJson, overpassQuery, fromOsm, cleanResult, pickDefault, messengerUrl, localDrafts, heuristicScore, hookFor, writeMessages, analyzeProspect, modelChain, newProspect, RUN, render };
 render();

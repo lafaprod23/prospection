@@ -1,7 +1,7 @@
 {
-  "name": "Prospection de nuit",
-  "short_name": "Prospection",
-  "description": "Trouve des clients locaux et prépare tes messages avec l'IA.",
+  "name": "RDP AI — Prospection automatisée",
+  "short_name": "RDP AI",
+  "description": "Studio RDP: trouve des clients locaux et prépare tes messages avec l'IA.",
   "lang": "fr",
   "start_url": "./",
   "scope": "./",
